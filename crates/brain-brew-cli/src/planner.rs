@@ -34,7 +34,7 @@ use crate::package_resolver::{
     DiscoveryPolicy, DiscoveryResult, DiscoveryStats, discover_package_manifests,
     validate_package_dependencies,
 };
-use crate::path_authorization::PathAuthorizer;
+use crate::path_authorization::{PathAuthorizer, ResolutionLog};
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct PackageIdentity {
@@ -498,10 +498,12 @@ impl ManifestRegistry {
         )?;
         // Nearly every command goes on to plan from the root base, so it starts
         // decoding alongside the overlays. Nothing here waits for it: an error
-        // below is reported at once, however large the base is.
+        // below is reported at once, however large the base is. Its path lookups
+        // belong to this load, so they go to the same log.
         let root = manifests[root_index].clone();
+        let log = ResolutionLog::current();
         let pending_root = thread::Builder::new()
-            .spawn(move || decode_root_base(&root))
+            .spawn(move || ResolutionLog::install(log, || decode_root_base(&root)))
             .ok();
         let overlay_documents = decode_overlay_catalogs(&manifests)?;
 

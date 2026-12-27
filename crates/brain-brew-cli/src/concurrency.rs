@@ -5,11 +5,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::thread;
 
+use crate::path_authorization::ResolutionLog;
+
 /// Apply `work` to every item on scoped threads and return results in input order.
 ///
 /// Workers share one queue, so uneven items balance across threads. Callers
 /// inspect results in input order, so the first error they report is the one a
 /// sequential loop would reach. A worker panic resumes on the calling thread.
+/// Path lookups made by workers are logged as if the calling thread made them.
 pub(crate) fn map_in_order<T, R>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R>
 where
     T: Sync,
@@ -22,19 +25,22 @@ where
         return items.iter().map(work).collect();
     }
     let next = AtomicUsize::new(0);
+    let log = ResolutionLog::current();
     let mut results = (0..items.len()).map(|_| None).collect::<Vec<_>>();
     thread::scope(|scope| {
         let handles = (0..workers)
             .map(|_| {
                 scope.spawn(|| {
-                    let mut done = Vec::new();
-                    loop {
-                        let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(item) = items.get(index) else {
-                            return done;
-                        };
-                        done.push((index, work(item)));
-                    }
+                    ResolutionLog::install(log.clone(), || {
+                        let mut done = Vec::new();
+                        loop {
+                            let index = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(item) = items.get(index) else {
+                                return done;
+                            };
+                            done.push((index, work(item)));
+                        }
+                    })
                 })
             })
             .collect::<Vec<_>>();

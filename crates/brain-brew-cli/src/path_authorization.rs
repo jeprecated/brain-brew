@@ -1,11 +1,80 @@
 //! Canonical-root filesystem authorization for schema-owned relative paths.
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use brain_brew_formats::safe_relative_path::SafeRelativePath;
+
+/// Where a path led, following every symlink.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ResolvedPath {
+    canonical: PathBuf,
+    is_dir: bool,
+}
+
+/// Each path an authorizer looked up and where it led; `None` was unresolvable.
+pub(crate) type PathResolutions = BTreeMap<PathBuf, Option<ResolvedPath>>;
+
+pub(crate) fn resolve_path(path: &Path) -> Option<ResolvedPath> {
+    let canonical = fs::canonicalize(path).ok()?;
+    let is_dir = canonical.is_dir();
+    Some(ResolvedPath { canonical, is_dir })
+}
+
+thread_local! {
+    static RESOLUTION_LOG: RefCell<Option<ResolutionLog>> = const { RefCell::new(None) };
+}
+
+/// Collects the lookups of every authorizer used while it is installed.
+#[derive(Clone, Default)]
+pub(crate) struct ResolutionLog(Arc<Mutex<PathResolutions>>);
+
+impl ResolutionLog {
+    /// Run `work` and return every path lookup it made, including failed ones.
+    pub(crate) fn record<T>(work: impl FnOnce() -> T) -> (T, PathResolutions) {
+        let log = Self::default();
+        let result = Self::install(Some(log.clone()), work);
+        let resolutions =
+            std::mem::take(&mut *log.0.lock().unwrap_or_else(PoisonError::into_inner));
+        (result, resolutions)
+    }
+
+    /// The log of this thread, to be installed on threads working for it.
+    pub(crate) fn current() -> Option<Self> {
+        RESOLUTION_LOG.with_borrow(Clone::clone)
+    }
+
+    pub(crate) fn install<T>(log: Option<Self>, work: impl FnOnce() -> T) -> T {
+        struct Restore(Option<ResolutionLog>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                RESOLUTION_LOG.set(self.0.take());
+            }
+        }
+        let _restore = Restore(RESOLUTION_LOG.replace(log));
+        work()
+    }
+}
+
+fn canonicalize(path: &Path) -> io::Result<PathBuf> {
+    let result = fs::canonicalize(path);
+    if let Some(log) = ResolutionLog::current() {
+        let resolved = result.as_ref().ok().map(|canonical| ResolvedPath {
+            canonical: canonical.clone(),
+            is_dir: canonical.is_dir(),
+        });
+        log.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(path.to_path_buf(), resolved);
+    }
+    result
+}
 
 /// A selected, canonical filesystem root. Selecting the root is a caller policy
 /// decision; paths authorized beneath it can never select another root.
@@ -18,7 +87,7 @@ pub(crate) struct PathAuthorizer {
 impl PathAuthorizer {
     pub(crate) fn new(root_name: impl Into<String>, root: &Path) -> Result<Self, String> {
         let root_name = root_name.into();
-        let canonical_root = fs::canonicalize(root)
+        let canonical_root = canonicalize(root)
             .map_err(|error| format!("selected {root_name} root {}: {error}", root.display()))?;
         let metadata = fs::metadata(&canonical_root).map_err(|error| {
             format!(
@@ -47,7 +116,7 @@ impl PathAuthorizer {
     ) -> Result<AuthorizedPath, Box<PathAuthorizationError>> {
         let request = self.request(declaring_file, field, raw)?;
         let joined = self.canonical_root.join(request.relative.as_path());
-        let resolved = fs::canonicalize(&joined).map_err(|error| {
+        let resolved = canonicalize(&joined).map_err(|error| {
             request.error(format!("target cannot be resolved for reading: {error}"))
         })?;
         self.require_contained(&request, &resolved)?;
@@ -63,7 +132,7 @@ impl PathAuthorizer {
         raw: &str,
     ) -> Result<AuthorizedPath, Box<PathAuthorizationError>> {
         let request = self.request(referring_source, field, raw)?;
-        let referring_source = fs::canonicalize(referring_source).map_err(|error| {
+        let referring_source = canonicalize(referring_source).map_err(|error| {
             request.error(format!("referring source cannot be resolved: {error}"))
         })?;
         self.require_contained(&request, &referring_source)?;
@@ -71,7 +140,7 @@ impl PathAuthorizer {
             .parent()
             .ok_or_else(|| request.error("referring source has no parent directory".to_owned()))?;
         let joined = parent.join(request.relative.as_path());
-        let resolved = fs::canonicalize(&joined).map_err(|error| {
+        let resolved = canonicalize(&joined).map_err(|error| {
             request.error(format!("target cannot be resolved for reading: {error}"))
         })?;
         self.require_contained(&request, &resolved)?;
