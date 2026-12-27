@@ -4297,6 +4297,32 @@ fn path_matches_pattern(pattern: &str, path: &str) -> bool {
     pattern_index == pattern.len()
 }
 
+/// Coverage entries ordered by path. All paths with a common prefix are
+/// neighbours in that order, so finding them does not scan the other entries.
+struct EntriesByPathPrefix<'a>(Vec<(usize, &'a TranslationCoverageEntry)>);
+
+impl<'a> EntriesByPathPrefix<'a> {
+    fn new(entries: &'a [TranslationCoverageEntry]) -> Self {
+        let mut ordered = entries.iter().enumerate().collect::<Vec<_>>();
+        ordered.sort_by(|(_, left), (_, right)| left.path.cmp(&right.path));
+        Self(ordered)
+    }
+
+    /// Exactly the entries whose path starts with `prefix`, in report order.
+    fn get(&self, prefix: &str) -> Vec<&'a TranslationCoverageEntry> {
+        let start = self
+            .0
+            .partition_point(|(_, entry)| entry.path.as_str() < prefix);
+        let mut found = self.0[start..]
+            .iter()
+            .take_while(|(_, entry)| entry.path.starts_with(prefix))
+            .copied()
+            .collect::<Vec<_>>();
+        found.sort_by_key(|(index, _)| *index);
+        found.into_iter().map(|(_, entry)| entry).collect()
+    }
+}
+
 fn note_navigation_rows(context: &SelectedTranslationContext, filter: Option<&str>) -> Vec<Value> {
     let rows = main_field_rows(
         &context.source_deck,
@@ -4313,16 +4339,11 @@ fn note_navigation_rows(context: &SelectedTranslationContext, filter: Option<&st
             rows_by_note
         },
     );
+    let entries_by_path_prefix = EntriesByPathPrefix::new(&context.report.entries);
     let mut notes = Vec::new();
     for (index, (note_id, note)) in context.source_deck.notes.iter().enumerate() {
         let field_rows = rows_by_note.get(note_id).cloned().unwrap_or_default();
-        let note_entries = context
-            .report
-            .entries
-            .iter()
-            .filter(|entry| entry.path.starts_with(&format!("notes.{note_id}.")))
-            .cloned()
-            .collect::<Vec<_>>();
+        let note_entries = entries_by_path_prefix.get(&format!("notes.{note_id}."));
         if !note_matches_filter(&field_rows, &note_entries, filter) {
             continue;
         }
@@ -4431,19 +4452,14 @@ fn note_pivot_notes_json(
             rows_by_note
         },
     );
+    let entries_by_path_prefix = EntriesByPathPrefix::new(&context.report.entries);
     let mut notes = Vec::new();
     for (index, (note_id, note)) in source_deck.notes.iter().enumerate() {
         if selected_note.is_some_and(|selected| selected != note_id.as_str()) {
             continue;
         }
         let field_rows = rows_by_note.get(note_id).cloned().unwrap_or_default();
-        let note_entries = context
-            .report
-            .entries
-            .iter()
-            .filter(|entry| entry.path.starts_with(&format!("notes.{note_id}.")))
-            .cloned()
-            .collect::<Vec<_>>();
+        let note_entries = entries_by_path_prefix.get(&format!("notes.{note_id}."));
         if !note_matches_filter(&field_rows, &note_entries, filter) {
             continue;
         }
@@ -4525,7 +4541,7 @@ fn note_context_prefix(path: &str) -> Option<String> {
 
 fn note_matches_filter(
     rows: &[MainFieldRow],
-    entries: &[TranslationCoverageEntry],
+    entries: &[&TranslationCoverageEntry],
     filter: Option<&str>,
 ) -> bool {
     match filter.unwrap_or("all") {
@@ -4546,7 +4562,7 @@ fn note_matches_filter(
     }
 }
 
-fn note_status(rows: &[MainFieldRow], entries: &[TranslationCoverageEntry]) -> &'static str {
+fn note_status(rows: &[MainFieldRow], entries: &[&TranslationCoverageEntry]) -> &'static str {
     if rows.iter().any(|row| {
         !row.structural && row.category == TranslationCoverageCategory::UntranslatedFallback
     }) {
@@ -5966,6 +5982,58 @@ fn open_browser(url: &str) {
     };
 
     let _ = command.spawn();
+}
+
+#[cfg(test)]
+mod entries_by_path_prefix_tests {
+    use super::*;
+
+    #[test]
+    fn entries_found_by_note_prefix_equal_a_scan_of_all_entries() {
+        let entry = |path: &str, source: usize| TranslationCoverageEntry {
+            path: path.to_owned(),
+            source: source.to_string(),
+            category: TranslationCoverageCategory::UntranslatedFallback,
+            translated: None,
+            old_source: None,
+            context: None,
+        };
+        // Dotted IDs nest (`note.a` also matches entries of `note.a.b`), and `-`
+        // sorts before `.`, so neighbours in path order are not simply grouped.
+        let ids = [
+            "note.a",
+            "note.a.b",
+            "note.a-b",
+            "note.a.b.c",
+            "note.ab",
+            "note.z",
+        ];
+        let mut entries = vec![entry("deck.name", 0), entry("notes.note.a", 1)];
+        for (round, suffix) in ["fields.z", "tags", "fields.a.message.x", "fields.z"]
+            .iter()
+            .enumerate()
+        {
+            for (index, id) in ids.iter().rev().enumerate() {
+                entries.push(entry(&format!("notes.{id}.{suffix}"), round * 10 + index));
+            }
+        }
+        entries.push(entry("note_types.note-type.a.name", 99));
+
+        let ordered = EntriesByPathPrefix::new(&entries);
+        for id in ids
+            .iter()
+            .chain(&["note", "note.missing", "note.a.b.c.d", ""])
+        {
+            let prefix = format!("notes.{id}.");
+            let scanned = entries
+                .iter()
+                .filter(|entry| entry.path.starts_with(&prefix))
+                .collect::<Vec<_>>();
+            assert_eq!(ordered.get(&prefix), scanned, "{prefix}");
+        }
+        assert_eq!(ordered.get("notes.note.a.").len(), 12);
+        assert_eq!(ordered.get("notes.note.a.b.").len(), 8);
+    }
 }
 
 #[cfg(test)]

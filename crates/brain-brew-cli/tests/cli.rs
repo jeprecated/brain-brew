@@ -920,6 +920,56 @@ fn workbench_optional_metadata_list_is_paginated_and_keeps_full_totals() {
 }
 
 #[test]
+fn workbench_note_list_matches_entries_of_notes_whose_id_extends_another() {
+    let dir = temp_dir("workbench-nested-note-ids");
+    let note = |id: &str, guid: &str, capital: &str| {
+        format!(
+            "  {id}:\n    note_type_id: note-type.country\n    fields:\n      field.country: Finland\n      field.capital: {capital}\n      field.flag: ''\n    tags: []\n    adapter_ids:\n      crowdanki:guid: {guid}\n"
+        )
+    };
+    let (before, rest) = SAMPLE_CANONICAL_YAML.split_once("notes:\n").unwrap();
+    let (_, media) = rest.split_once("media:\n").unwrap();
+    fs::write(
+        dir.join("deck.yaml"),
+        format!(
+            "{before}notes:\n{}{}{}media:\n{media}",
+            note("note.a", "a", "Helsinki"),
+            note("note.a.b", "b", "Helsinki"),
+            note("note.c", "c", "Finland"),
+        ),
+    )
+    .unwrap();
+    write_workbench_manifest_and_overlay(
+        &dir,
+        "id: overlay.translation.da\nkind: translation\ntranslations:\n  no_change:\n    - Finland\nstale_translations:\n  - old_source: Gone\n    new_source: Helsinki\n    target: Helsingfors\n    context: notes.note.a.b\n",
+    );
+    let server = spawn_workbench_server([
+        "workbench",
+        "serve",
+        "--manifest",
+        dir.join("brainbrew.yaml").to_str().unwrap(),
+        "--port",
+        "0",
+        "--no-open",
+    ]);
+    let ids = |filter: &str| {
+        get_json(&server.url(&format!(
+            "/api/workbench/note-list?language=da&filter={filter}"
+        )))["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["note_id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(ids("all"), ["note.a", "note.a.b", "note.c"]);
+    assert_eq!(ids("missing"), ["note.a"]);
+    // Entries of `note.a.b` also start with `notes.note.a.`.
+    assert_eq!(ids("stale"), ["note.a", "note.a.b"]);
+}
+
+#[test]
 fn workbench_navigation_lists_reject_invalid_pagination() {
     let dir = temp_dir("workbench-navigation-list-errors");
     write_workbench_repeated_source_workspace(&dir);
