@@ -236,3 +236,267 @@ fn the_first_failing_write_in_artifact_order_is_reported() {
     assert_eq!(tree(&fixture.output()), original);
     assert!(fixture.leftovers().is_empty(), "{:?}", fixture.leftovers());
 }
+
+/// Reuse of unchanged files from the previous output through hard links.
+#[cfg(unix)]
+mod reuse {
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+
+    use super::*;
+
+    /// Inode, link count, and permission bits of every published file.
+    fn inodes(root: &Path) -> BTreeMap<PathBuf, (u64, u64, u32)> {
+        tree(root)
+            .into_iter()
+            .map(|(path, _)| {
+                let metadata = fs::symlink_metadata(root.join(&path)).unwrap();
+                let identity = (metadata.ino(), metadata.nlink(), metadata.mode() & 0o7777);
+                (path, identity)
+            })
+            .collect()
+    }
+
+    fn media(index: usize) -> PathBuf {
+        Path::new("media").join(image(index))
+    }
+
+    /// Published files kept from `before`; everything must be unshared again.
+    fn reused(fixture: &Fixture, before: &BTreeMap<PathBuf, (u64, u64, u32)>) -> Vec<PathBuf> {
+        let default_mode = fs::metadata(fixture.path("deck.yaml")).unwrap().mode() & 0o7777;
+        let after = inodes(&fixture.output());
+        for (path, (_, links, mode)) in &after {
+            assert_eq!(*links, 1, "{} is still shared", path.display());
+            assert_eq!(*mode, default_mode, "{} mode", path.display());
+        }
+        assert!(fixture.leftovers().is_empty(), "{:?}", fixture.leftovers());
+        after
+            .into_iter()
+            .filter(|(path, (inode, ..))| before.get(path).is_some_and(|old| old.0 == *inode))
+            .map(|(path, _)| path)
+            .collect()
+    }
+
+    fn hidden(fixture: &Fixture, suffix: &str) -> PathBuf {
+        let names = fixture.leftovers();
+        let name = names.iter().find(|name| name.ends_with(suffix));
+        fixture.path(name.unwrap_or_else(|| panic!("no {suffix} in {names:?}")))
+    }
+
+    fn crash(fixture: &Fixture, point: &str) {
+        let crashed = fixture.export(
+            true,
+            &[
+                ("BRAINBREW_OUTPUT_FAIL_POINT", point),
+                ("BRAINBREW_OUTPUT_FAIL_MODE", "crash"),
+            ],
+        );
+        assert!(
+            stderr(&crashed).contains("interrupted"),
+            "{}",
+            stderr(&crashed)
+        );
+    }
+
+    /// Recover without publishing again: the existing output is refused.
+    fn recover_only(fixture: &Fixture) {
+        let refused = fixture.export(false, &[]);
+        assert!(
+            stderr(&refused).contains("pass --force"),
+            "{}",
+            stderr(&refused)
+        );
+        assert!(fixture.leftovers().is_empty(), "{:?}", fixture.leftovers());
+        for (path, (_, links, _)) in inodes(&fixture.output()) {
+            assert_eq!(links, 1, "{} is still shared", path.display());
+        }
+    }
+
+    #[test]
+    fn unchanged_media_is_shared_with_the_backup_only_until_publication_finishes() {
+        let fixture = Fixture::new();
+        fixture.export_ok(false);
+        let before = inodes(&fixture.output());
+        fixture.write_deck("Changed text.");
+
+        crash(&fixture, "before-publish");
+        let staged = inodes(&hidden(&fixture, ".stage"));
+        for index in 0..IMAGES {
+            let (inode, links, _) = staged[&media(index)];
+            assert_eq!((inode, links), (before[&media(index)].0, 2));
+        }
+        assert_eq!(staged[Path::new("deck.json")].1, 1);
+
+        fixture.export_ok(true);
+        assert_eq!(
+            reused(&fixture, &before),
+            (0..IMAGES).map(media).collect::<Vec<_>>()
+        );
+        let deck = fs::read_to_string(fixture.output().join("deck.json")).unwrap();
+        assert!(deck.contains("Changed text."));
+    }
+
+    #[test]
+    fn files_that_differ_in_any_way_are_written_afresh() {
+        let fixture = Fixture::new();
+        fixture.export_ok(false);
+        let output = fixture.output();
+        let set_mode = |index, mode| {
+            let path = output.join(media(index));
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        fs::hard_link(output.join(media(1)), fixture.path("elsewhere.png")).unwrap();
+        set_mode(2, 0o600);
+        set_mode(3, 0o755);
+        // Same length, different bytes, in the old output.
+        fs::write(output.join(media(4)), "IMAGE 4").unwrap();
+        // A changed source image.
+        fs::write(fixture.path("media").join(image(5)), "new image 5").unwrap();
+        fs::remove_file(output.join(media(6))).unwrap();
+        fs::write(output.join("media/stale.png"), b"stale").unwrap();
+        fixture.write_deck("Media integrity test.");
+        let before = inodes(&output);
+        let source = inodes(&fixture.path("media"));
+
+        fixture.export_ok(true);
+
+        let reused = reused(&fixture, &before);
+        for index in 1..=6 {
+            assert!(!reused.contains(&media(index)), "image {index} was reused");
+        }
+        for index in (0..1).chain(7..IMAGES) {
+            assert!(
+                reused.contains(&media(index)),
+                "image {index} was rewritten"
+            );
+        }
+        let files = tree(&output);
+        assert_eq!(files.len(), IMAGES + 1);
+        for index in 0..IMAGES {
+            let expected = fs::read(fixture.path("media").join(image(index))).unwrap();
+            assert_eq!(files[index + 1], (media(index), expected));
+        }
+        assert_eq!(fs::read(fixture.path("elsewhere.png")).unwrap(), b"image 1");
+        assert_eq!(
+            inodes(&fixture.path("media")),
+            source,
+            "source media must never be linked"
+        );
+    }
+
+    #[test]
+    fn a_filesystem_that_refuses_links_gets_copies() {
+        let fixture = Fixture::new();
+        fixture.export_ok(false);
+        let original = tree(&fixture.output());
+        let before = inodes(&fixture.output());
+
+        let result = fixture.export(true, &[("BRAINBREW_OUTPUT_FAIL_POINT", "stage-link")]);
+
+        assert!(result.status.success(), "{}", stderr(&result));
+        assert_eq!(tree(&fixture.output()), original);
+        assert!(reused(&fixture, &before).is_empty());
+    }
+
+    #[test]
+    fn symlinks_in_the_old_output_are_refused_and_left_alone() {
+        for directory in [false, true] {
+            let fixture = Fixture::new();
+            fixture.export_ok(false);
+            let (link, moved) = if directory {
+                (fixture.output().join("media"), fixture.path("moved"))
+            } else {
+                (fixture.output().join(media(1)), fixture.path("moved.png"))
+            };
+            fs::rename(&link, &moved).unwrap();
+            symlink(&moved, &link).unwrap();
+            let original = tree(&fixture.output());
+
+            let refused = fixture.export(true, &[]);
+
+            assert!(!refused.status.success());
+            assert!(
+                stderr(&refused).contains("unsupported type"),
+                "{}",
+                stderr(&refused)
+            );
+            assert_eq!(tree(&fixture.output()), original);
+            assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+            assert!(fixture.leftovers().is_empty(), "{:?}", fixture.leftovers());
+        }
+    }
+
+    #[test]
+    fn a_failure_after_linking_leaves_the_old_tree_intact_and_unshared() {
+        for point in [
+            format!("stage-sync:media/{}", image(IMAGES - 1)),
+            "before-publish".to_owned(),
+            "after-publish".to_owned(),
+        ] {
+            let fixture = Fixture::new();
+            fixture.export_ok(false);
+            fs::write(fixture.output().join("stale.bin"), b"stale").unwrap();
+            let original = tree(&fixture.output());
+            let before = inodes(&fixture.output());
+            fixture.write_deck("Changed text.");
+
+            let failed = fixture.export(true, &[("BRAINBREW_OUTPUT_FAIL_POINT", &point)]);
+
+            assert!(!failed.status.success());
+            assert_eq!(tree(&fixture.output()), original, "{point}");
+            assert_eq!(inodes(&fixture.output()), before, "{point}");
+            assert!(fixture.leftovers().is_empty(), "{:?}", fixture.leftovers());
+        }
+    }
+
+    #[test]
+    fn recovery_from_every_uncertain_state_restores_the_old_tree() {
+        type Interrupt = fn(&Fixture);
+        let states: [(&str, Interrupt); 3] = [
+            ("backup renamed", |_| {}),
+            ("prepared, nothing renamed", |fixture| {
+                fs::rename(hidden(fixture, ".backup"), fixture.output()).unwrap();
+            }),
+            ("published, not yet recorded", |fixture| {
+                fs::rename(hidden(fixture, ".stage"), fixture.output()).unwrap();
+            }),
+        ];
+        for (state, interrupt) in states {
+            let fixture = Fixture::new();
+            fixture.export_ok(false);
+            fs::write(fixture.output().join("stale.bin"), b"stale").unwrap();
+            let original = tree(&fixture.output());
+            let before = inodes(&fixture.output());
+            fixture.write_deck("Changed text.");
+            crash(&fixture, "before-publish");
+            interrupt(&fixture);
+
+            recover_only(&fixture);
+
+            assert_eq!(tree(&fixture.output()), original, "{state}");
+            assert_eq!(inodes(&fixture.output()), before, "{state}");
+        }
+    }
+
+    #[test]
+    fn recovery_after_recorded_publication_keeps_the_new_tree() {
+        for deleted in [0, IMAGES / 2, IMAGES] {
+            let fixture = Fixture::new();
+            fixture.export_ok(false);
+            fs::write(fixture.output().join("stale.bin"), b"stale").unwrap();
+            fixture.write_deck("Changed text.");
+            crash(&fixture, "after-publish");
+            let published = tree(&fixture.output());
+            assert_eq!(published.len(), IMAGES + 1);
+            // Interrupted while the backup was being deleted.
+            let backup = hidden(&fixture, ".backup");
+            for index in 0..deleted {
+                fs::remove_file(backup.join(media(index))).unwrap();
+            }
+
+            recover_only(&fixture);
+
+            assert_eq!(tree(&fixture.output()), published);
+        }
+    }
+}
