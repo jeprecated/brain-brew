@@ -580,7 +580,7 @@ fn snapshot_source_tree(
         ));
     }
 
-    let cache_path = publish_cache_tree(&staged_source, &nar_hash)?;
+    let cache_path = publish_cache_tree(&staged_source, &nar_hash, cache_source_path(&nar_hash))?;
     Ok(FetchedSource {
         source_path: cache_path,
         nar_hash,
@@ -651,9 +651,6 @@ fn unpack_tarball(
     } else {
         copy_decompressed_tar(input, &mut staged_tar, download, policy, source)?;
     }
-    staged_tar.as_file_mut().sync_all().map_err(|error| {
-        format!("package source {source:?}: failed to sync staged tar: {error}")
-    })?;
     package_tree::extract_tar(
         staged_tar.path(),
         destination,
@@ -860,8 +857,11 @@ fn nar_hash_path(path: &Path) -> Result<String, String> {
     ))
 }
 
-fn publish_cache_tree(staged_source: &Path, nar_hash: &str) -> Result<PathBuf, String> {
-    let cache_path = cache_source_path(nar_hash);
+fn publish_cache_tree(
+    staged_source: &Path,
+    nar_hash: &str,
+    cache_path: PathBuf,
+) -> Result<PathBuf, String> {
     let parent = cache_path
         .parent()
         .ok_or_else(|| format!("cache path {} has no parent", cache_path.display()))?;
@@ -1246,6 +1246,53 @@ targets: {}
             .expect_err("archive expansion ratio is bounded");
         assert!(error.contains("archive_expansion_ratio"), "{error}");
         assert!(!destination.exists());
+    }
+
+    #[test]
+    fn only_the_published_cache_tree_is_synced() {
+        let root = TempDir::new().unwrap();
+        let archive = root.path().join("fixture.tar.gz");
+        write_compressible_archive(&archive);
+        let source = archive.to_str().unwrap();
+        let policy = FetchPolicy {
+            max_expansion_ratio: u64::MAX,
+            ..FetchPolicy::default()
+        };
+        package_tree::sync_log::take();
+
+        let download =
+            fetch_policy::fetch_to_temp(source, &policy, policy.max_download_bytes, None).unwrap();
+        let extracted = root.path().join("extracted");
+        unpack_tarball(&download, &extracted, &policy, source).unwrap();
+        let staged = root.path().join("staged");
+        package_tree::copy_filtered(&extracted, &staged).unwrap();
+        let nar_hash = validated_nar_hash(&staged, "staged package tree").unwrap();
+        assert_eq!(
+            package_tree::sync_log::take(),
+            Vec::<PathBuf>::new(),
+            "download, extraction and staging never outlive the command"
+        );
+
+        let cache_path = root.path().join("cache/sources/entry");
+        publish_cache_tree(&staged, &nar_hash, cache_path.clone()).unwrap();
+        let synced = package_tree::sync_log::take();
+        assert_eq!(synced.len(), 1, "{synced:?}");
+        assert!(
+            synced[0].starts_with(cache_path.parent().unwrap())
+                && synced[0].ends_with("source/pkg/repeated.txt"),
+            "{synced:?}"
+        );
+        assert_eq!(
+            validated_nar_hash(&cache_path, "cached package tree").unwrap(),
+            nar_hash
+        );
+
+        publish_cache_tree(&staged, &nar_hash, cache_path).unwrap();
+        assert_eq!(
+            package_tree::sync_log::take(),
+            Vec::<PathBuf>::new(),
+            "a warm cache entry is verified, not rewritten"
+        );
     }
 
     #[test]
