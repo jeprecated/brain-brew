@@ -1005,7 +1005,13 @@ impl WorkspaceMetadata {
             query.target.as_deref(),
             query.overlay.as_deref(),
         )?;
-        let detail = note_pivot_json_from_context(&context, &manifest, None, Some(note));
+        let detail = note_pivot_json_from_context(
+            &context,
+            &RenderedDecks::new(&context),
+            &manifest,
+            None,
+            Some(note),
+        );
         if detail["notes"].as_array().is_none_or(Vec::is_empty) {
             return Err(WorkbenchError::not_found(format!("unknown note {note:?}")));
         }
@@ -1075,6 +1081,7 @@ impl WorkspaceMetadata {
         )?;
         Ok(note_pivot_json_from_context(
             &context,
+            &RenderedDecks::new(&context),
             &manifest,
             query.filter.as_deref(),
             query.note.as_deref(),
@@ -1094,6 +1101,7 @@ impl WorkspaceMetadata {
         )?;
         Ok(source_string_pivot_json_from_context(
             &context,
+            &RenderedDecks::new(&context),
             &manifest,
             query.source.as_deref(),
             query.content_group.as_deref(),
@@ -1111,6 +1119,7 @@ impl WorkspaceMetadata {
         )?;
         Ok(card_pivot_json_from_context(
             &context,
+            &RenderedDecks::new(&context),
             &manifest,
             query.card.as_deref(),
             query.filter.as_deref(),
@@ -1137,6 +1146,7 @@ impl WorkspaceMetadata {
             query.target.as_deref(),
             query.overlay.as_deref(),
         )?;
+        let rendered = RenderedDecks::new(&context);
         Ok(json!({
             "language": {
                 "code": context.selection.language_code,
@@ -1155,9 +1165,10 @@ impl WorkspaceMetadata {
                 .iter()
                 .flat_map(|row| content_group_badges_for_note(&context.source_deck, &row.note_id))
                 .collect::<BTreeSet<_>>(),
-            "note_pivot": note_pivot_json_from_context(&context, &manifest, None, None),
+            "note_pivot": note_pivot_json_from_context(&context, &rendered, &manifest, None, None),
             "source_string_pivot": source_string_pivot_json_from_context(
                 &context,
+                &rendered,
                 &manifest,
                 query.source.as_deref(),
                 query.content_group.as_deref(),
@@ -1165,6 +1176,7 @@ impl WorkspaceMetadata {
             ),
             "card_pivot": card_pivot_json_from_context(
                 &context,
+                &rendered,
                 &manifest,
                 query.card.as_deref(),
                 None,
@@ -2367,6 +2379,40 @@ struct SelectedTranslationContext {
     final_report: TranslationStackCoverageReport,
 }
 
+/// The source and target deck of one request with their variables rendered. Card
+/// previews need the whole rendered deck, so each deck is rendered at most once.
+struct RenderedDecks<'a> {
+    context: &'a SelectedTranslationContext,
+    source: std::cell::OnceCell<Result<CanonicalDeck, String>>,
+    target: std::cell::OnceCell<Result<CanonicalDeck, String>>,
+}
+
+impl<'a> RenderedDecks<'a> {
+    fn new(context: &'a SelectedTranslationContext) -> Self {
+        Self {
+            context,
+            source: std::cell::OnceCell::new(),
+            target: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn source(&self) -> &Result<CanonicalDeck, String> {
+        self.source
+            .get_or_init(|| render_deck(&self.context.source_deck))
+    }
+
+    fn target(&self) -> &Result<CanonicalDeck, String> {
+        self.target
+            .get_or_init(|| render_deck(&self.context.target_deck))
+    }
+}
+
+fn render_deck(deck: &CanonicalDeck) -> Result<CanonicalDeck, String> {
+    #[cfg(test)]
+    tests::DECK_RENDERS.set(tests::DECK_RENDERS.get() + 1);
+    deck.render_variables().map_err(|error| error.to_string())
+}
+
 #[derive(Clone, Debug)]
 struct ApplyValidation {
     diagnostics: Vec<DomainDiagnostic>,
@@ -3014,6 +3060,7 @@ fn optional_metadata_list_json_from_context(
 
 fn note_pivot_json_from_context(
     context: &SelectedTranslationContext,
+    rendered: &RenderedDecks,
     manifest: &FederatedDeckManifest,
     filter: Option<&str>,
     selected_note: Option<&str>,
@@ -3031,7 +3078,7 @@ fn note_pivot_json_from_context(
         &context.source_deck,
         &context.target_deck,
         context,
-        &entries_by_path,
+        rendered,
         &source_counts,
         filter,
         selected_note,
@@ -3142,6 +3189,7 @@ fn optional_metadata_json_from_context(
 
 fn source_string_pivot_json_from_context(
     context: &SelectedTranslationContext,
+    rendered: &RenderedDecks,
     manifest: &FederatedDeckManifest,
     selected_source: Option<&str>,
     content_group_filter: Option<&str>,
@@ -3205,7 +3253,7 @@ fn source_string_pivot_json_from_context(
         .map(|source| {
             rows.iter()
                 .filter(|row| row.source == source)
-                .map(|row| source_string_occurrence_json(context, row))
+                .map(|row| source_string_occurrence_json(context, rendered, row))
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
@@ -3243,6 +3291,7 @@ fn source_string_pivot_json_from_context(
 
 fn card_pivot_json_from_context(
     context: &SelectedTranslationContext,
+    rendered: &RenderedDecks,
     manifest: &FederatedDeckManifest,
     selected_card: Option<&str>,
     filter: Option<&str>,
@@ -3272,7 +3321,7 @@ fn card_pivot_json_from_context(
     let selected = selected_card_id
         .as_deref()
         .and_then(|card_id| cards.iter().find(|card| card.card_id == card_id))
-        .map(|card| card_detail_json(context, card));
+        .map(|card| card_detail_json(context, rendered, card));
     let content_groups = cards
         .iter()
         .flat_map(|card| card.content_group_badges.iter().cloned())
@@ -3425,7 +3474,11 @@ fn card_summary_json(card: &ProducedCardRow) -> Value {
     })
 }
 
-fn card_detail_json(context: &SelectedTranslationContext, card: &ProducedCardRow) -> Value {
+fn card_detail_json(
+    context: &SelectedTranslationContext,
+    rendered: &RenderedDecks,
+    card: &ProducedCardRow,
+) -> Value {
     let target_fields = context
         .target_deck
         .resolved_field_graph()
@@ -3476,20 +3529,20 @@ fn card_detail_json(context: &SelectedTranslationContext, card: &ProducedCardRow
         "status": card.status,
         "content_group_badges": card.content_group_badges,
         "fields": fields,
-        "source_preview": source_note.and_then(|note| source_note_type.map(|note_type| render_single_note_card(&context.source_deck, note, note_type, &card.template_id))),
-        "target_preview": target_note.and_then(|note| target_note_type.map(|note_type| render_single_note_card(&context.target_deck, note, note_type, &card.template_id))),
+        "source_preview": source_note.and_then(|note| source_note_type.map(|note_type| render_single_note_card(rendered.source(), note, note_type, &card.template_id))),
+        "target_preview": target_note.and_then(|note| target_note_type.map(|note_type| render_single_note_card(rendered.target(), note, note_type, &card.template_id))),
     })
 }
 
 fn render_single_note_card(
-    deck: &CanonicalDeck,
+    rendered_deck: &Result<CanonicalDeck, String>,
     note: &Note,
     note_type: &NoteType,
     template_id: &StableId,
 ) -> Value {
-    let rendered_deck = match deck.render_variables() {
+    let rendered_deck = match rendered_deck {
         Ok(rendered) => rendered,
-        Err(error) => return json!({ "error": error.to_string(), "cards": [] }),
+        Err(error) => return json!({ "error": error, "cards": [] }),
     };
     let rendered_note = rendered_deck.notes.get(&note.id).unwrap_or(note);
     let rendered_note_type = rendered_deck
@@ -3606,6 +3659,7 @@ fn source_string_groups(
 
 fn source_string_occurrence_json(
     context: &SelectedTranslationContext,
+    rendered: &RenderedDecks,
     row: &MainFieldRow,
 ) -> Value {
     let target_fields = context
@@ -3644,8 +3698,8 @@ fn source_string_occurrence_json(
         "source_capability": source_capability,
         "translation_capability": translation_capability,
         "controls": ["direct", "contextual", "no_change"],
-        "source_preview": note.and_then(|note| source_note_type.map(|note_type| render_note_cards(&context.source_deck, note, note_type))),
-        "target_preview": target_note.and_then(|note| target_note_type.map(|note_type| render_note_cards(&context.target_deck, note, note_type))),
+        "source_preview": note.and_then(|note| source_note_type.map(|note_type| render_note_cards(rendered.source(), note, note_type))),
+        "target_preview": target_note.and_then(|note| target_note_type.map(|note_type| render_note_cards(rendered.target(), note, note_type))),
     })
 }
 
@@ -4358,7 +4412,7 @@ fn note_pivot_notes_json(
     source_deck: &CanonicalDeck,
     target_deck: &CanonicalDeck,
     context: &SelectedTranslationContext,
-    _entries_by_path: &BTreeMap<&str, &TranslationCoverageEntry>,
+    rendered: &RenderedDecks,
     source_counts: &BTreeMap<String, usize>,
     filter: Option<&str>,
     selected_note: Option<&str>,
@@ -4424,12 +4478,12 @@ fn note_pivot_notes_json(
                 })
             })
             .collect::<Vec<_>>();
-        let source_preview = render_note_cards(source_deck, note, note_type);
+        let source_preview = render_note_cards(rendered.source(), note, note_type);
         let target_note_type = target_deck
             .note_types
             .get(&target_note.note_type_id)
             .unwrap_or(note_type);
-        let target_preview = render_note_cards(target_deck, target_note, target_note_type);
+        let target_preview = render_note_cards(rendered.target(), target_note, target_note_type);
         let title = note_title(Some(note), Some(note_type));
         notes.push(json!({
             "index": index,
@@ -4537,10 +4591,14 @@ fn is_stale_category(category: TranslationCoverageCategory) -> bool {
     )
 }
 
-fn render_note_cards(deck: &CanonicalDeck, note: &Note, note_type: &NoteType) -> Value {
-    let rendered_deck = match deck.render_variables() {
+fn render_note_cards(
+    rendered_deck: &Result<CanonicalDeck, String>,
+    note: &Note,
+    note_type: &NoteType,
+) -> Value {
+    let rendered_deck = match rendered_deck {
         Ok(rendered) => rendered,
-        Err(error) => return json!({ "error": error.to_string(), "cards": [] }),
+        Err(error) => return json!({ "error": error, "cards": [] }),
     };
     let rendered_note = rendered_deck.notes.get(&note.id).unwrap_or(note);
     let rendered_note_type = rendered_deck
@@ -6122,5 +6180,107 @@ tombstones: []
             source_outputs,
             b"external new-language source\n",
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    thread_local! {
+        /// How often this thread rendered a whole deck for card previews.
+        pub(super) static DECK_RENDERS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    const DECK: &str = "deck:\n  id: deck.previews\n  name: Previews\n  description: ''\n  adapter_ids: {}\n  variables:\n    greeting: Hello\nnote_types:\n  note-type.basic:\n    name: Basic\n    field_order:\n      - field.front\n    fields:\n      field.front:\n        name: Front\n    card_template_order:\n      - template.front\n    card_templates:\n      template.front:\n        name: Front\n        question_format: '${greeting} {{Front}}'\n        answer_format: '{{FrontSide}}!'\n        adapter_ids: {}\n    styling: ''\n    adapter_ids: {}\nnotes:\n  note.a:\n    note_type_id: note-type.basic\n    fields:\n      field.front: Shared\n    tags: []\n    adapter_ids: {}\n  note.a.b:\n    note_type_id: note-type.basic\n    fields:\n      field.front: Shared\n    tags: []\n    adapter_ids: {}\n  note.c:\n    note_type_id: note-type.basic\n    fields:\n      field.front: Other\n    tags: []\n    adapter_ids: {}\nmedia: {}\ntombstones: []\n";
+
+    fn preview_workspace(deck: &str) -> (tempfile::TempDir, WorkspaceMetadata) {
+        let workspace = tempfile::tempdir().unwrap();
+        let manifest_path = workspace.path().join("brainbrew.yaml");
+        fs::write(&manifest_path, "base: deck.yaml\noverlays:\n  overlay.translation.da:\n    file: da.yaml\n    kind: translation\ntargets:\n  da-standard:\n    overlays:\n      - overlay.translation.da\nlanguages:\n  da:\n    display_name: Danish\n    translation_overlays:\n      base: overlay.translation.da\n    primary_target: standard\n    targets:\n      standard: da-standard\n").unwrap();
+        fs::write(workspace.path().join("deck.yaml"), deck).unwrap();
+        fs::write(
+            workspace.path().join("da.yaml"),
+            "id: overlay.translation.da\nkind: translation\ntranslations:\n  direct:\n    Shared: Delt\n",
+        )
+        .unwrap();
+        let manifest = read_manifest(&manifest_path).unwrap();
+        let metadata = WorkspaceMetadata::load(&manifest_path, manifest, &[], false).unwrap();
+        (workspace, metadata)
+    }
+
+    fn comparison_pane(metadata: &WorkspaceMetadata) -> Value {
+        metadata
+            .comparison_pane_json(&ComparisonPaneQuery {
+                source: Some("Shared".to_owned()),
+                ..ComparisonPaneQuery::default()
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn comparison_pane_renders_each_deck_once_for_all_previews() {
+        let (_workspace, metadata) = preview_workspace(DECK);
+        DECK_RENDERS.set(0);
+        let pane = comparison_pane(&metadata);
+        assert_eq!(DECK_RENDERS.get(), 2, "one source and one target deck");
+
+        let question = |preview: &Value| preview["cards"][0]["question_html"].clone();
+        let html = |text: &str| {
+            json!(format!(
+                "Hello <span data-preview-field-id=\"field.front\">{text}</span>"
+            ))
+        };
+        let notes = pane["note_pivot"]["notes"].as_array().unwrap();
+        for (note, (source, target)) in
+            notes
+                .iter()
+                .zip([("Shared", "Delt"), ("Shared", "Delt"), ("Other", "Other")])
+        {
+            assert_eq!(question(&note["source_preview"]), html(source));
+            assert_eq!(question(&note["target_preview"]), html(target));
+        }
+        assert_eq!(notes.len(), 3);
+        let occurrences = pane["source_string_pivot"]["occurrences"]
+            .as_array()
+            .unwrap();
+        assert_eq!(occurrences.len(), 2);
+        assert_eq!(question(&occurrences[1]["target_preview"]), html("Delt"));
+        let card = &pane["card_pivot"]["selected_card"];
+        assert_eq!(question(&card["target_preview"]), html("Delt"));
+    }
+
+    #[test]
+    fn every_preview_reports_a_deck_that_cannot_be_rendered() {
+        let (_workspace, metadata) =
+            preview_workspace(&DECK.replace("name: Previews", "name: ${missing}"));
+        let pane = comparison_pane(&metadata);
+        let error = metadata
+            .selected_translation_context(&metadata.current_manifest().unwrap(), None, None, None)
+            .unwrap()
+            .source_deck
+            .render_variables()
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("missing"), "{error}");
+        let expected = json!({"error": error, "cards": []});
+        let previews = pane["note_pivot"]["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .chain(
+                pane["source_string_pivot"]["occurrences"]
+                    .as_array()
+                    .unwrap(),
+            )
+            .chain([&pane["card_pivot"]["selected_card"]])
+            .collect::<Vec<_>>();
+        assert_eq!(previews.len(), 6);
+        for item in previews {
+            assert_eq!(item["source_preview"], expected);
+            assert_eq!(item["target_preview"], expected);
+        }
     }
 }
