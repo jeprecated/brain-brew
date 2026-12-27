@@ -1,13 +1,14 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::env;
 use std::fs;
 use std::io::{self, IsTerminal, Read, Write};
+use std::mem;
 use std::path::{Path, PathBuf};
 
 use brain_brew_core::{
-    Overlay, OverlayKind, TranslationContextUnit, TranslationContextView,
-    TranslationCoverageCategory, TranslationCoverageEntry, TranslationCoverageReport,
-    TranslationMessageContext,
+    CanonicalDeck, ComposeReport, Overlay, OverlayKind, TranslationContextUnit,
+    TranslationContextView, TranslationCoverageCategory, TranslationCoverageEntry,
+    TranslationCoverageReport, TranslationMessageContext,
 };
 use brain_brew_formats::csv_note_source::CsvTranslationAuthoringProvenance;
 use brain_brew_formats::manifest::FederatedDeckManifest;
@@ -17,11 +18,12 @@ use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use serde_json::json;
 
 use crate::commands::translation_overlay::compose_lenient_translation_overlay;
+use crate::concurrency::map_in_order;
 use crate::help;
 use crate::io::{manifest_root, overlay_from_source_text, overlay_source_document, read_manifest};
 use crate::output;
 use crate::package_resolver::{DiscoveryPolicy, apply_discovery_option};
-use crate::planner::{ManifestRegistry, PlannedOverlay, plan_manifest_target};
+use crate::planner::{ManifestRegistry, PlannedOverlay, TargetPlan};
 use crate::workspace_mutation::{PlannedWorkspaceFile, commit_workspace_files, recover_workspace};
 
 const TRANSLATION_JSON_SCHEMA_VERSION: u32 = 1;
@@ -1000,74 +1002,146 @@ struct ScopedTranslationReport {
     overlay_file: String,
     overlay_path: PathBuf,
     report: TranslationCoverageReport,
-    context: TranslationContextView,
+    /// Built only for `--context`, the only output that reads it.
+    context: Option<TranslationContextView>,
     csv_translation_provenance: CsvTranslationAuthoringProvenance,
 }
 
 fn collect_translation_reports(
     args: &TranslationArgs,
 ) -> Result<Vec<ScopedTranslationReport>, String> {
-    let manifest = read_manifest(&args.manifest_path)?;
-    let target_names = selected_target_names(&manifest, args);
+    let reports = map_selected_targets(args, |target, plan| {
+        target_translation_reports(args, target, plan)
+    })?;
+    Ok(reports.into_iter().flatten().collect())
+}
 
+fn target_translation_reports(
+    args: &TranslationArgs,
+    target: &str,
+    plan: TargetPlan,
+) -> Result<Vec<ScopedTranslationReport>, TargetError> {
     let mut reports = Vec::new();
-    for target in &target_names {
-        let plan = plan_manifest_target(
-            &args.manifest_path,
-            target,
-            &args.include_paths,
-            &args.package_roots,
-            &args.discovery_policy,
-        )?;
-        let mut current = plan.base.clone();
-        for (planned, overlay) in &plan.overlays {
-            if overlay.translations.is_some() {
-                if overlay_matches_scope(target, planned, overlay, args) {
-                    let report = current
-                        .translation_coverage(overlay)
-                        .map_err(|error| format!("failed to resolve translation source fields for target {target}: {error}"))?;
-                    let full_context = current.translation_context(&report).map_err(|error| {
-                        format!("failed to build translation context for target {target}: {error}")
-                    })?;
-                    let mut entries = report
-                        .entries
-                        .iter()
-                        .filter(|entry| entry_matches_scope(entry, args))
-                        .cloned()
-                        .collect::<Vec<_>>();
-                    if args.duplicates {
-                        retain_duplicate_source_entries(&mut entries);
-                    }
-                    let scoped_report = TranslationCoverageReport {
-                        overlay_id: report.overlay_id,
-                        entries,
-                    };
-                    let context = filter_context_to_report(full_context, &scoped_report);
-                    reports.push(ScopedTranslationReport {
-                        target: target.clone(),
-                        overlay_id: planned.id.clone(),
-                        overlay_file: planned.display_file.clone(),
-                        overlay_path: planned.file.clone(),
-                        report: scoped_report,
-                        context,
-                        csv_translation_provenance: planned.csv_translation_provenance.clone(),
-                    });
-                }
-                current = compose_lenient_translation_overlay(&current, overlay)?;
-            } else {
-                current = current
-                    .compose(std::slice::from_ref(overlay))
-                    .map_err(|report| {
-                        output::compose_error(
-                            "translations",
-                            json!({"target": target, "overlay": planned.id}),
-                            &report,
-                        )
-                    })?;
+    let mut current = plan.base;
+    for (planned, overlay) in &plan.overlays {
+        if overlay.translations.is_some() && overlay_matches_scope(target, planned, overlay, args) {
+            let report = current.translation_coverage(overlay).map_err(|error| {
+                format!("failed to resolve translation source fields for target {target}: {error}")
+            })?;
+            let full_context = args
+                .context
+                .then(|| current.translation_context(&report))
+                .transpose()
+                .map_err(|error| {
+                    format!("failed to build translation context for target {target}: {error}")
+                })?;
+            let mut entries = report
+                .entries
+                .into_iter()
+                .filter(|entry| entry_matches_scope(entry, args))
+                .collect::<Vec<_>>();
+            if args.duplicates {
+                retain_duplicate_source_entries(&mut entries);
             }
+            let scoped_report = TranslationCoverageReport {
+                overlay_id: report.overlay_id,
+                entries,
+            };
+            let context =
+                full_context.map(|context| filter_context_to_report(context, &scoped_report));
+            reports.push(ScopedTranslationReport {
+                target: target.to_owned(),
+                overlay_id: planned.id.clone(),
+                overlay_file: planned.display_file.clone(),
+                overlay_path: planned.file.clone(),
+                report: scoped_report,
+                context,
+                csv_translation_provenance: planned.csv_translation_provenance.clone(),
+            });
         }
+        current = compose_target_overlay(&current, target, planned, overlay)?;
     }
     Ok(reports)
+}
+
+fn compose_target_overlay(
+    current: &CanonicalDeck,
+    target: &str,
+    planned: &PlannedOverlay,
+    overlay: &Overlay,
+) -> Result<CanonicalDeck, TargetError> {
+    if overlay.translations.is_some() {
+        return Ok(compose_lenient_translation_overlay(current, overlay)?);
+    }
+    current
+        .compose(std::slice::from_ref(overlay))
+        .map_err(|report| TargetError::Compose {
+            target: target.to_owned(),
+            overlay: planned.id.clone(),
+            report,
+        })
+}
+
+/// Why one target failed, carried as a value from the worker that found it.
+///
+/// `output::compose_error` keeps its diagnostics in thread-local state, so it
+/// must run on the calling thread, and only for the one error being reported.
+enum TargetError {
+    Message(String),
+    Compose {
+        target: String,
+        overlay: String,
+        report: ComposeReport,
+    },
+}
+
+impl From<String> for TargetError {
+    fn from(message: String) -> Self {
+        Self::Message(message)
+    }
+}
+
+impl TargetError {
+    fn into_command_error(self) -> String {
+        match self {
+            Self::Message(message) => message,
+            Self::Compose {
+                target,
+                overlay,
+                report,
+            } => output::compose_error(
+                "translations",
+                json!({"target": target, "overlay": overlay}),
+                &report,
+            ),
+        }
+    }
+}
+
+/// Plan every selected target and apply `work` to it, in target order.
+///
+/// Targets are independent and read-only, so they share one registry and run
+/// concurrently. Each call loads its own registry, so it sees the sources as
+/// they are on disk now, not as an earlier step of the command decoded them.
+fn map_selected_targets<R: Send>(
+    args: &TranslationArgs,
+    work: impl Fn(&str, TargetPlan) -> Result<R, TargetError> + Sync,
+) -> Result<Vec<R>, String> {
+    let manifest = read_manifest(&args.manifest_path)?;
+    let target_names = selected_target_names(&manifest, args);
+    if target_names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let registry = ManifestRegistry::load_with_policy(
+        &args.manifest_path,
+        &args.include_paths,
+        &args.package_roots,
+        &args.discovery_policy,
+    )?;
+    map_in_order(&target_names, |target| work(target, registry.plan(target)?))
+        .into_iter()
+        .map(|result| result.map_err(TargetError::into_command_error))
+        .collect()
 }
 
 fn selected_target_names(manifest: &FederatedDeckManifest, args: &TranslationArgs) -> Vec<String> {
@@ -1595,13 +1669,25 @@ fn filter_context_to_report(
     mut context: TranslationContextView,
     report: &TranslationCoverageReport,
 ) -> TranslationContextView {
-    context.units.retain(|unit| {
-        report.entries.iter().any(|entry| {
-            entry.path == unit.path
-                && entry.category == unit.category
-                && entry.source == unit.source
-                && entry.context.as_deref() == unit.context.as_deref()
+    let reported = report
+        .entries
+        .iter()
+        .map(|entry| {
+            (
+                entry.path.as_str(),
+                mem::discriminant(&entry.category),
+                entry.source.as_str(),
+                entry.context.as_deref(),
+            )
         })
+        .collect::<HashSet<_>>();
+    context.units.retain(|unit| {
+        reported.contains(&(
+            unit.path.as_str(),
+            mem::discriminant(&unit.category),
+            unit.source.as_str(),
+            unit.context.as_deref(),
+        ))
     });
     context
 }
@@ -1706,30 +1792,22 @@ fn print_no_translation_reports(args: &TranslationArgs) -> Result<(), String> {
 fn non_dictionary_translation_overlays(
     args: &TranslationArgs,
 ) -> Result<Vec<OverlayChoice>, String> {
-    let manifest = read_manifest(&args.manifest_path)?;
-    let target_names = selected_target_names(&manifest, args);
-    let mut choices = BTreeSet::<OverlayChoice>::new();
-    for target in target_names {
-        let plan = plan_manifest_target(
-            &args.manifest_path,
-            &target,
-            &args.include_paths,
-            &args.package_roots,
-            &args.discovery_policy,
-        )?;
+    let choices = map_selected_targets(args, |target, plan| {
+        let mut choices = Vec::new();
         for (planned, overlay) in &plan.overlays {
             if overlay.kind == OverlayKind::Translation
                 && overlay.translations.is_none()
-                && overlay_matches_scope(&target, planned, overlay, args)
+                && overlay_matches_scope(target, planned, overlay, args)
             {
-                choices.insert(OverlayChoice {
+                choices.push(OverlayChoice {
                     id: planned.id.clone(),
                     label: planned.display_file.clone(),
                 });
             }
         }
-    }
-    Ok(choices.into_iter().collect())
+        Ok(choices)
+    })?;
+    Ok(sorted_overlay_choices(choices))
 }
 
 fn print_human_reports(reports: &[ScopedTranslationReport], full: bool) {
@@ -2090,11 +2168,19 @@ fn print_json_contexts(reports: &[ScopedTranslationReport]) {
                 "language": inferred_report_language(report),
                 "overlay": report.overlay_id,
                 "file": report.overlay_file,
-                "units": report.context.units.iter().map(context_unit_json).collect::<Vec<_>>(),
+                "units": context_units(report).iter().map(context_unit_json).collect::<Vec<_>>(),
             })
         })
         .collect::<Vec<_>>();
     print_translation_json("translation_context", json!({ "contexts": contexts_json }));
+}
+
+fn context_units(report: &ScopedTranslationReport) -> &[TranslationContextUnit] {
+    &report
+        .context
+        .as_ref()
+        .expect("--context builds the context of every report")
+        .units
 }
 
 fn context_unit_json(unit: &TranslationContextUnit) -> serde_json::Value {
@@ -2154,9 +2240,7 @@ fn context_unit_json(unit: &TranslationContextUnit) -> serde_json::Value {
 fn print_human_contexts(reports: &[ScopedTranslationReport], full: bool) {
     for report in reports {
         let language = inferred_report_language(report);
-        let units = report
-            .context
-            .units
+        let units = context_units(report)
             .iter()
             .filter(|unit| full || default_context_includes_unit(unit))
             .collect::<Vec<_>>();
@@ -2801,37 +2885,18 @@ fn validate_final_translation_composition(
     if updated_overlays.is_empty() {
         return Ok(());
     }
-    let manifest = read_manifest(&args.manifest_path)?;
-    for target in selected_target_names(&manifest, args) {
-        let plan = plan_manifest_target(
-            &args.manifest_path,
-            &target,
-            &args.include_paths,
-            &args.package_roots,
-            &args.discovery_policy,
-        )?;
-        let mut current = plan.base.clone();
+    map_selected_targets(args, |target, plan| {
+        let mut current = plan.base;
         for (planned, original_overlay) in &plan.overlays {
             let canonical_path = fs::canonicalize(&planned.file)
                 .map_err(|error| format!("{}: {error}", planned.file.display()))?;
             let overlay = updated_overlays
                 .get(&canonical_path)
                 .unwrap_or(original_overlay);
-            if overlay.translations.is_some() {
-                current = compose_lenient_translation_overlay(&current, overlay)?;
-            } else {
-                current = current
-                    .compose(std::slice::from_ref(overlay))
-                    .map_err(|report| {
-                        output::compose_error(
-                            "translations",
-                            json!({"target": target, "overlay": planned.id}),
-                            &report,
-                        )
-                    })?;
-            }
+            current = compose_target_overlay(&current, target, planned, overlay)?;
         }
-    }
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -2842,37 +2907,38 @@ struct OverlayChoice {
 }
 
 fn translation_overlay_choices(args: &TranslationArgs) -> Result<Vec<OverlayChoice>, String> {
-    let manifest = read_manifest(&args.manifest_path)?;
-    let target_names = selected_target_names(&manifest, args);
-    let mut choices = BTreeSet::<OverlayChoice>::new();
-    for target in target_names {
-        let plan = plan_manifest_target(
-            &args.manifest_path,
-            &target,
-            &args.include_paths,
-            &args.package_roots,
-            &args.discovery_policy,
-        )?;
+    let choices = map_selected_targets(args, |target, plan| {
+        let mut choices = Vec::new();
         for (planned, overlay) in &plan.overlays {
             if overlay.kind == OverlayKind::Translation
                 && args
                     .language
                     .as_ref()
-                    .is_none_or(|language| language_matches(language, &target, planned, overlay))
+                    .is_none_or(|language| language_matches(language, target, planned, overlay))
             {
                 let suffix = if overlay.translations.is_some() {
                     ""
                 } else {
                     "  (no translations: dictionary)"
                 };
-                choices.insert(OverlayChoice {
+                choices.push(OverlayChoice {
                     id: planned.id.clone(),
                     label: format!("{}  {}{}", planned.id, planned.display_file, suffix),
                 });
             }
         }
-    }
-    Ok(choices.into_iter().collect())
+        Ok(choices)
+    })?;
+    Ok(sorted_overlay_choices(choices))
+}
+
+fn sorted_overlay_choices(choices: Vec<Vec<OverlayChoice>>) -> Vec<OverlayChoice> {
+    choices
+        .into_iter()
+        .flatten()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 fn inferred_languages(manifest: &FederatedDeckManifest) -> Vec<String> {
@@ -3131,6 +3197,49 @@ fn color_enabled(is_terminal: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_is_built_only_when_the_context_output_reads_it() {
+        let dir = env::temp_dir().join(format!(
+            "brain-brew-translations-context-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("deck.yaml"),
+            "deck:\n  id: deck.example\n  name: Example\n  description: ''\n  adapter_ids: {}\nnote_types: {}\nnotes: {}\nmedia: {}\ntombstones: []\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("da.yaml"),
+            "id: overlay.translation.da\nkind: translation\ntranslations: {}\n",
+        )
+        .unwrap();
+        let manifest = dir.join("brainbrew.yaml");
+        fs::write(
+            &manifest,
+            "base: deck.yaml\noverlays:\n  overlay.translation.da:\n    file: da.yaml\ntargets:\n  da:\n    overlays:\n      - overlay.translation.da\n",
+        )
+        .unwrap();
+        let built = |flags: &[&str]| {
+            let mut args = vec!["--manifest".to_owned(), manifest.display().to_string()];
+            args.extend(flags.iter().map(|flag| (*flag).to_owned()));
+            let reports =
+                collect_translation_reports(&parse_translation_args(&args).unwrap()).unwrap();
+            assert_eq!(reports.len(), 1);
+            reports[0]
+                .context
+                .as_ref()
+                .map(|context| context.units.len())
+        };
+
+        for flags in [&[][..], &["--summary"], &["--json"], &["--apply"]] {
+            assert_eq!(built(flags), None, "{flags:?}");
+        }
+        assert_eq!(built(&["--context"]), Some(1));
+        assert_eq!(built(&["--context", "--source", "no match"]), Some(0));
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn raw_mode_uses_crlf_line_endings() {
