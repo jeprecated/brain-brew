@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use brain_brew_core::{CanonicalDeck, FieldValue, StableId};
+use brain_brew_core::{CanonicalDeck, FieldValue, MediaReference, StableId};
 
 use crate::canonical_yaml;
 use crate::csv_note_source::{
@@ -18,8 +18,8 @@ use crate::csv_note_source::{
 };
 use crate::source_document::{
     EditLocation, ImageConversionReport, IncludeRequest, IncludeState, IncludedSource,
-    PreparedSource, SourceDocumentEmission, SourceDocumentError, SourceFile, SourceProvenance,
-    convert_text_to_images, prepare_source,
+    MediaHashEdit, PreparedSource, SourceDocumentEmission, SourceDocumentError, SourceFile,
+    SourceProvenance, convert_text_to_images, prepare_source,
 };
 
 /// Closed set of scalar Canonical Deck source locations supported by mutators.
@@ -489,52 +489,46 @@ impl CanonicalSourceDocument {
         expected_path: &str,
         sha256: &str,
     ) -> Result<EditLocation, SourceDocumentError> {
-        let path = format!("media.{media_id}.sha256");
+        self.set_media_hashes(&[MediaHashEdit {
+            media_id: media_id.clone(),
+            expected_path: expected_path.to_owned(),
+            sha256: sha256.to_owned(),
+        }])
+    }
+
+    /// Compare-and-set many declared media hashes, all or nothing.
+    ///
+    /// Edits apply in order and the first failing edit is reported. The document
+    /// is copied and validated once per batch: validation never reads a hash, so
+    /// no edit can make a valid document invalid for a later edit to repair.
+    pub fn set_media_hashes(
+        &mut self,
+        edits: &[MediaHashEdit],
+    ) -> Result<EditLocation, SourceDocumentError> {
         let mut next = self.clone();
-        if next.includes.media().is_some() {
-            let (media, dirty) = next.includes.media_mut().expect("media include exists");
-            let reference = media.get_mut(media_id).ok_or_else(|| {
-                SourceDocumentError::at(
+        let location = next
+            .includes
+            .media_source()
+            .map_or(EditLocation::Root, EditLocation::Included);
+        if let Some((media, dirty)) = next.includes.media_mut() {
+            for edit in edits {
+                set_declared_media_hash(
+                    media,
+                    edit,
                     &next.provenance,
-                    &path,
-                    format!("media ID {media_id} is not declared in the included media map"),
-                )
-            })?;
-            ensure_media_path(
-                &next.provenance,
-                &path,
-                reference.path.as_str(),
-                expected_path,
-            )?;
-            reference.sha256 = sha256.to_owned();
-            *dirty = true;
+                    " in the included media map",
+                )?;
+                *dirty = true;
+            }
             next.deck.media = media.clone();
-            let location = next
-                .includes
-                .media_source()
-                .map(EditLocation::Included)
-                .expect("media source exists");
-            next.validate()?;
-            *self = next;
-            return Ok(location);
+        } else {
+            for edit in edits {
+                set_declared_media_hash(&mut next.deck.media, edit, &next.provenance, "")?;
+            }
         }
-        let reference = next.deck.media.get_mut(media_id).ok_or_else(|| {
-            SourceDocumentError::at(
-                &next.provenance,
-                &path,
-                format!("media ID {media_id} is not declared"),
-            )
-        })?;
-        ensure_media_path(
-            &next.provenance,
-            &path,
-            reference.path.as_str(),
-            expected_path,
-        )?;
-        reference.sha256 = sha256.to_owned();
         next.validate()?;
         *self = next;
-        Ok(EditLocation::Root)
+        Ok(location)
     }
 
     /// Convert strict whole-field image HTML using a caller-built path lookup.
@@ -1073,21 +1067,37 @@ fn template_mut<'a>(
         .find(|template| &template.id == template_id)
 }
 
-fn ensure_media_path(
+fn set_declared_media_hash(
+    media: &mut BTreeMap<StableId, MediaReference>,
+    edit: &MediaHashEdit,
     provenance: &SourceProvenance,
-    schema_path: &str,
-    actual: &str,
-    expected: &str,
+    declared_where: &str,
 ) -> Result<(), SourceDocumentError> {
-    if actual == expected {
-        Ok(())
-    } else {
-        Err(SourceDocumentError::at(
+    let MediaHashEdit {
+        media_id,
+        expected_path,
+        sha256,
+    } = edit;
+    let path = format!("media.{media_id}.sha256");
+    let reference = media.get_mut(media_id).ok_or_else(|| {
+        SourceDocumentError::at(
             provenance,
-            schema_path,
-            format!("expected media path {expected:?}, found {actual:?}"),
-        ))
+            &path,
+            format!("media ID {media_id} is not declared{declared_where}"),
+        )
+    })?;
+    if reference.path != *expected_path {
+        return Err(SourceDocumentError::at(
+            provenance,
+            &path,
+            format!(
+                "expected media path {expected_path:?}, found {:?}",
+                reference.path
+            ),
+        ));
     }
+    reference.sha256.clone_from(sha256);
+    Ok(())
 }
 
 #[cfg(test)]

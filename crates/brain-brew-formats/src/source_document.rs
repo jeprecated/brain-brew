@@ -132,6 +132,14 @@ pub enum EditLocation {
     Included(SourceProvenance),
 }
 
+/// One compare-and-set edit of a declared media hash.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MediaHashEdit {
+    pub media_id: StableId,
+    pub expected_path: String,
+    pub sha256: String,
+}
+
 /// Canonical root source plus only those included sources changed by edits.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SourceDocumentEmission {

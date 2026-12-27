@@ -22,7 +22,7 @@ use crate::canonical_source_document::{NoteAuthoringLocation, NoteAuthoringProve
 use crate::canonical_yaml;
 use crate::source_document::{
     EditLocation, ImageConversionReport, IncludeRequest, IncludeState, IncludedSource,
-    SourceDocumentEmission, SourceDocumentError, SourceFile, SourceProvenance,
+    MediaHashEdit, SourceDocumentEmission, SourceDocumentError, SourceFile, SourceProvenance,
     convert_text_to_images, ensure_non_empty, prepare_source,
 };
 
@@ -634,31 +634,54 @@ impl OverlaySourceDocument {
         expected_path: &str,
         sha256: &str,
     ) -> Result<EditLocation, SourceDocumentError> {
-        let path = format!("media.{media_id}.sha256");
+        self.set_media_hashes(&[MediaHashEdit {
+            media_id: media_id.clone(),
+            expected_path: expected_path.to_owned(),
+            sha256: sha256.to_owned(),
+        }])
+    }
+
+    /// Compare-and-set many inline overlay media hashes, all or nothing.
+    ///
+    /// Edits apply in order and the first failing edit is reported. The document
+    /// is copied and validated once per batch: validation never reads a hash, so
+    /// no edit can make a valid document invalid for a later edit to repair.
+    pub fn set_media_hashes(
+        &mut self,
+        edits: &[MediaHashEdit],
+    ) -> Result<EditLocation, SourceDocumentError> {
         let mut next = self.clone();
-        let media = next
-            .overlay
-            .media_changes
-            .get_mut(media_id)
-            .and_then(|change| change.media.as_mut())
-            .ok_or_else(|| {
-                SourceDocumentError::at(
+        for MediaHashEdit {
+            media_id,
+            expected_path,
+            sha256,
+        } in edits
+        {
+            let path = format!("media.{media_id}.sha256");
+            let media = next
+                .overlay
+                .media_changes
+                .get_mut(media_id)
+                .and_then(|change| change.media.as_mut())
+                .ok_or_else(|| {
+                    SourceDocumentError::at(
+                        &next.provenance,
+                        &path,
+                        "overlay media payload is not present",
+                    )
+                })?;
+            if media.path != *expected_path {
+                return Err(SourceDocumentError::at(
                     &next.provenance,
                     &path,
-                    "overlay media payload is not present",
-                )
-            })?;
-        if media.path != expected_path {
-            return Err(SourceDocumentError::at(
-                &next.provenance,
-                &path,
-                format!(
-                    "expected media path {expected_path:?}, found {:?}",
-                    media.path
-                ),
-            ));
+                    format!(
+                        "expected media path {expected_path:?}, found {:?}",
+                        media.path
+                    ),
+                ));
+            }
+            media.sha256.clone_from(sha256);
         }
-        media.sha256 = sha256.to_owned();
         next.validate()?;
         *self = next;
         Ok(EditLocation::Root)
