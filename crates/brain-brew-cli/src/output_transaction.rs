@@ -15,6 +15,7 @@ use brain_brew_formats::safe_relative_path::SafeRelativePath;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::concurrency::try_for_each_in_order;
 use crate::workspace_mutation::nearest_existing_ancestor;
 
 #[derive(Debug)]
@@ -197,34 +198,77 @@ fn publish_in_existing_parent(
     remove_journal(&journal_path)
 }
 
+/// Files written and synced at the same time while staging.
+///
+/// Almost all staging time is spent waiting for the disk, so this does not
+/// follow the CPU count: concurrent syncs share the filesystem's journal
+/// commits and the device's queue even on one core. It is also the most staged
+/// files ever open at once, far below the usual limits (256 on macOS).
+const STAGE_WORKERS: usize = 32;
+
+struct StagedFile {
+    raw: String,
+    destination: PathBuf,
+    file: File,
+    bytes: Vec<u8>,
+}
+
+/// Write and sync every artifact below `stage`, then sync its directories.
+///
+/// Paths are validated and files created one at a time in artifact order; only
+/// writing and syncing the created files is concurrent.
 fn stage_artifacts(stage: &Path, artifacts: Vec<OutputArtifact>) -> Result<(), String> {
     let mut seen = BTreeSet::new();
-    for artifact in artifacts {
-        let raw = artifact.path.to_str().ok_or_else(|| {
-            format!(
-                "generated artifact path {:?} is not valid UTF-8",
-                artifact.path
-            )
-        })?;
-        let safe = SafeRelativePath::new(raw)
-            .map_err(|error| format!("invalid generated artifact path {raw:?}: {error}"))?;
-        if !seen.insert(safe.as_str().to_owned()) {
-            return Err(format!("duplicate generated artifact path {raw:?}"));
-        }
-        let destination = stage.join(safe.as_path());
-        if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
-        }
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&destination)
-            .map_err(|error| format!("{}: {error}", destination.display()))?;
-        file.write_all(&artifact.bytes)
-            .and_then(|()| file.sync_all())
-            .map_err(|error| format!("{}: {error}", destination.display()))?;
-    }
+    let created = artifacts
+        .into_iter()
+        .map(|artifact| create_staged_file(stage, artifact, &mut seen));
+    try_for_each_in_order(STAGE_WORKERS, created, write_staged_file)?;
     sync_tree(stage)
+}
+
+fn create_staged_file(
+    stage: &Path,
+    artifact: OutputArtifact,
+    seen: &mut BTreeSet<String>,
+) -> Result<StagedFile, String> {
+    let raw = artifact.path.to_str().ok_or_else(|| {
+        format!(
+            "generated artifact path {:?} is not valid UTF-8",
+            artifact.path
+        )
+    })?;
+    let safe = SafeRelativePath::new(raw)
+        .map_err(|error| format!("invalid generated artifact path {raw:?}: {error}"))?;
+    if !seen.insert(safe.as_str().to_owned()) {
+        return Err(format!("duplicate generated artifact path {raw:?}"));
+    }
+    let destination = stage.join(safe.as_path());
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
+    }
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&destination)
+        .map_err(|error| format!("{}: {error}", destination.display()))?;
+    Ok(StagedFile {
+        raw: raw.to_owned(),
+        destination,
+        file,
+        bytes: artifact.bytes,
+    })
+}
+
+fn write_staged_file(mut staged: StagedFile) -> Result<(), String> {
+    staged
+        .file
+        .write_all(&staged.bytes)
+        .map_err(|error| format!("{}: {error}", staged.destination.display()))?;
+    injected_failure(&format!("stage-sync:{}", staged.raw))?;
+    staged
+        .file
+        .sync_all()
+        .map_err(|error| format!("{}: {error}", staged.destination.display()))
 }
 
 fn recover_output_journal(parent: &Path, journal_path: &Path) -> Result<(), String> {
@@ -396,7 +440,6 @@ fn remove_empty_parents(paths: &[PathBuf]) {
 }
 
 fn sync_tree(path: &Path) -> Result<(), String> {
-    let mut directories = vec![path.to_path_buf()];
     for entry in fs::read_dir(path).map_err(|error| format!("{}: {error}", path.display()))? {
         let entry = entry.map_err(|error| format!("{}: {error}", path.display()))?;
         if entry
@@ -405,13 +448,9 @@ fn sync_tree(path: &Path) -> Result<(), String> {
             .is_dir()
         {
             sync_tree(&entry.path())?;
-            directories.push(entry.path());
         }
     }
-    for directory in directories.into_iter().rev() {
-        sync_directory(&directory)?;
-    }
-    Ok(())
+    sync_directory(path)
 }
 
 fn sync_directory(path: &Path) -> Result<(), String> {
