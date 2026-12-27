@@ -7,7 +7,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
 
 use brain_brew_core::{CanonicalDeck, ChangeIntent, FieldValue, Overlay, OverlayKind, StableId};
 use brain_brew_formats::canonical_source_document::{
@@ -16,6 +17,7 @@ use brain_brew_formats::canonical_source_document::{
 use brain_brew_formats::csv_note_source::CsvTranslationAuthoringProvenance;
 use brain_brew_formats::manifest::{self, FederatedDeckManifest};
 use brain_brew_formats::media;
+use brain_brew_formats::overlay_source_document::OverlaySourceDocument;
 use brain_brew_formats::source_document::{
     IncludedSourceKind, SourceProvenance as DocumentProvenance,
 };
@@ -32,7 +34,7 @@ use crate::package_resolver::{
     DiscoveryPolicy, DiscoveryResult, DiscoveryStats, discover_package_manifests,
     validate_package_dependencies,
 };
-use crate::path_authorization::PathAuthorizer;
+use crate::path_authorization::{PathAuthorizer, ResolutionLog};
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct PackageIdentity {
@@ -205,6 +207,21 @@ impl TargetPlan {
     }
 }
 
+/// A target checked and expanded exactly like a [`TargetPlan`], sharing the
+/// registry's base deck instead of owning a copy of it.
+pub(crate) struct ResolvedTarget {
+    manifest_index: usize,
+    target: String,
+    pub(crate) qualified_name: String,
+    base_label: String,
+    base_document: Arc<CanonicalSourceDocument>,
+    base_source: SourceProvenance,
+    base_includes: Vec<SourceProvenance>,
+    pub(crate) overlays: Vec<(PlannedOverlay, Overlay)>,
+    target_expansion: Vec<TargetExpansion>,
+    media_declarations: BTreeMap<String, MediaDeclarationProvenance>,
+}
+
 #[derive(Clone)]
 pub(crate) struct RegistryManifest {
     pub(crate) path: PathBuf,
@@ -231,14 +248,122 @@ pub(crate) fn plan_manifest_target(
     .plan(target)
 }
 
+/// A decoded document together with the provenance of the files it came from.
+struct DecodedSource<D> {
+    document: Arc<D>,
+    /// The document's own file, its includes, and its CSV sources. Hashed right
+    /// after decoding, so hashes describe the decoded bytes for as long as the
+    /// document is reused; a failure is reported by the plan that needs them.
+    files: Result<SourceFiles, String>,
+    /// Media assets are never decoded, so they are read only once a plan asks.
+    media_assets: OnceLock<Result<Vec<SourceProvenance>, String>>,
+}
+
+#[derive(Clone)]
+struct SourceFiles {
+    source: SourceProvenance,
+    includes: Vec<SourceProvenance>,
+}
+
+impl DecodedSource<CanonicalSourceDocument> {
+    fn from_base(
+        loaded: &RegistryManifest,
+        path: &Path,
+        document: Arc<CanonicalSourceDocument>,
+    ) -> Self {
+        let files = source_files(
+            loaded,
+            path,
+            PlanSourceKind::Base,
+            document.included_sources(),
+            document.csv_sources(),
+        );
+        Self {
+            document,
+            files,
+            media_assets: OnceLock::new(),
+        }
+    }
+
+    fn provenance(&self, loaded: &RegistryManifest, path: &Path) -> Result<SourceFiles, String> {
+        self.files_with_media_assets(loaded, path, self.document.media_asset_sources())
+    }
+}
+
+impl DecodedSource<OverlaySourceDocument> {
+    /// The overlay as written: CSV sources are listed but not materialized,
+    /// because their content depends on the deck a target composes.
+    fn overlay(loaded: &RegistryManifest, path: &Path) -> Result<Self, String> {
+        overlay_document_from_package(path, &loaded.root, &loaded.include_roots)
+            .map(|document| Self::from_overlay(loaded, path, document))
+    }
+
+    fn from_overlay(
+        loaded: &RegistryManifest,
+        path: &Path,
+        document: OverlaySourceDocument,
+    ) -> Self {
+        let files = source_files(
+            loaded,
+            path,
+            PlanSourceKind::Overlay {
+                kind: document.resolved_overlay().kind,
+            },
+            document.included_sources(),
+            document.csv_sources(),
+        );
+        Self {
+            document: Arc::new(document),
+            files,
+            media_assets: OnceLock::new(),
+        }
+    }
+
+    fn provenance(&self, loaded: &RegistryManifest, path: &Path) -> Result<SourceFiles, String> {
+        self.files_with_media_assets(loaded, path, self.document.media_asset_sources())
+    }
+}
+
+impl<D> DecodedSource<D> {
+    fn files_with_media_assets(
+        &self,
+        loaded: &RegistryManifest,
+        path: &Path,
+        media_asset_sources: &BTreeMap<StableId, String>,
+    ) -> Result<SourceFiles, String> {
+        let mut files = self.files.clone()?;
+        let media_assets = self
+            .media_assets
+            .get_or_init(|| media_asset_source_provenance(loaded, path, media_asset_sources));
+        files.includes.extend(media_assets.clone()?);
+        Ok(files)
+    }
+}
+
+type DecodedBase = Arc<DecodedSource<CanonicalSourceDocument>>;
+type DecodedRootBase = ((PathBuf, PathBuf), DecodedBase);
+
+struct BaseDocuments {
+    /// The root base decoding since the registry started loading. A failure is
+    /// dropped: the plan that needs the base decodes it again and reports the
+    /// error in its usual place.
+    pending_root: Option<thread::JoinHandle<Option<DecodedRootBase>>>,
+    /// Base decks decoded so far, keyed by declaring manifest and authorized
+    /// file. Manifests that name the same file share its document but not its
+    /// provenance.
+    decoded: BTreeMap<(PathBuf, PathBuf), DecodedBase>,
+}
+
 pub(crate) struct ManifestRegistry {
     root_index: usize,
     manifests: Vec<RegistryManifest>,
     packages: BTreeMap<String, usize>,
     discovery_stats: DiscoveryStats,
-    /// Base decks decoded so far, keyed by authorized file; every target of a
-    /// manifest plans from the same base.
-    base_documents: Mutex<BTreeMap<PathBuf, Arc<CanonicalSourceDocument>>>,
+    /// Every target of a manifest plans from the same base.
+    base_documents: Mutex<BaseDocuments>,
+    /// Every catalog overlay as decoded while loading, keyed by authorized
+    /// file. It never changes afterwards, so concurrent plans share it freely.
+    overlay_documents: BTreeMap<PathBuf, Arc<DecodedSource<OverlaySourceDocument>>>,
 }
 
 impl ManifestRegistry {
@@ -371,7 +496,16 @@ impl ManifestRegistry {
                 .map(|loaded| (&loaded.path, &loaded.manifest))
                 .collect::<Vec<_>>(),
         )?;
-        validate_overlay_catalogs(&manifests)?;
+        // Nearly every command goes on to plan from the root base, so it starts
+        // decoding alongside the overlays. Nothing here waits for it: an error
+        // below is reported at once, however large the base is. Its path lookups
+        // belong to this load, so they go to the same log.
+        let root = manifests[root_index].clone();
+        let log = ResolutionLog::current();
+        let pending_root = thread::Builder::new()
+            .spawn(move || ResolutionLog::install(log, || decode_root_base(&root)))
+            .ok();
+        let overlay_documents = decode_overlay_catalogs(&manifests)?;
 
         let mut packages = BTreeMap::new();
         for (index, loaded) in manifests.iter().enumerate() {
@@ -400,7 +534,11 @@ impl ManifestRegistry {
             manifests,
             packages,
             discovery_stats: discovery.stats,
-            base_documents: Mutex::default(),
+            base_documents: Mutex::new(BaseDocuments {
+                pending_root,
+                decoded: BTreeMap::new(),
+            }),
+            overlay_documents,
         })
     }
 
@@ -412,21 +550,52 @@ impl ManifestRegistry {
         &self,
         loaded: &RegistryManifest,
         base_path: &Path,
-    ) -> Result<Arc<CanonicalSourceDocument>, String> {
+    ) -> Result<DecodedBase, String> {
         let mut documents = self
             .base_documents
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(document) = documents.get(base_path) {
-            return Ok(Arc::clone(document));
+        if let Some(pending) = documents.pending_root.take() {
+            let decoded = pending
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            documents.decoded.extend(decoded);
         }
-        let document = Arc::new(canonical_document_from_package(
-            base_path,
-            &loaded.root,
-            &loaded.include_roots,
-        )?);
-        documents.insert(base_path.to_path_buf(), Arc::clone(&document));
-        Ok(document)
+        let documents = &mut documents.decoded;
+        let key = (loaded.path.clone(), base_path.to_path_buf());
+        if let Some(decoded) = documents.get(&key) {
+            return Ok(Arc::clone(decoded));
+        }
+        let shared = documents
+            .iter()
+            .find(|((_, path), _)| path == base_path)
+            .map(|(_, decoded)| Arc::clone(&decoded.document));
+        let document = match shared {
+            Some(document) => document,
+            None => Arc::new(canonical_document_from_package(
+                base_path,
+                &loaded.root,
+                &loaded.include_roots,
+            )?),
+        };
+        let decoded = Arc::new(DecodedSource::from_base(loaded, base_path, document));
+        documents.insert(key, Arc::clone(&decoded));
+        Ok(decoded)
+    }
+
+    /// The decoded catalog overlay at the authorized `file` of `loaded`.
+    ///
+    /// Only a path that resolves elsewhere than it did while loading is missing
+    /// from the snapshot, and is decoded here.
+    fn overlay_document(
+        &self,
+        loaded: &RegistryManifest,
+        file: &Path,
+    ) -> Result<Arc<DecodedSource<OverlaySourceDocument>>, String> {
+        match self.overlay_documents.get(file) {
+            Some(document) => Ok(Arc::clone(document)),
+            None => DecodedSource::overlay(loaded, file).map(Arc::new),
+        }
     }
 
     pub(crate) fn manifests(&self) -> &[RegistryManifest] {
@@ -448,44 +617,16 @@ impl ManifestRegistry {
         let mut sources = BTreeMap::<PathBuf, SourceProvenance>::new();
         for loaded in &self.manifests {
             let base_path = authorize_manifest_path(loaded, "base", &loaded.manifest.base)?;
-            let base_document = self.base_document(loaded, &base_path)?;
-            let source = source_provenance(loaded, base_path.clone(), PlanSourceKind::Base)?;
-            sources.insert(source.path.clone(), source);
-            for include in included_provenance(loaded, base_document.included_sources())?
-                .into_iter()
-                .chain(csv_source_provenance(loaded, base_document.csv_sources())?)
-                .chain(media_asset_source_provenance(
-                    loaded,
-                    &base_path,
-                    base_document.media_asset_sources(),
-                )?)
-            {
-                sources.insert(include.path.clone(), include);
-            }
+            let base = self.base_document(loaded, &base_path)?;
+            insert_source_files(&mut sources, base.provenance(loaded, &base_path)?);
             for (overlay_id, entry) in &loaded.manifest.overlays {
                 let file = authorize_manifest_path(
                     loaded,
                     format!("overlays.{overlay_id}.file"),
                     &entry.file,
                 )?;
-                let document =
-                    overlay_document_from_package(&file, &loaded.root, &loaded.include_roots)?;
-                let overlay = document.resolved_overlay();
-                let kind = overlay.kind;
-                let source =
-                    source_provenance(loaded, file.clone(), PlanSourceKind::Overlay { kind })?;
-                sources.insert(source.path.clone(), source);
-                for include in included_provenance(loaded, document.included_sources())?
-                    .into_iter()
-                    .chain(csv_source_provenance(loaded, document.csv_sources())?)
-                    .chain(media_asset_source_provenance(
-                        loaded,
-                        &file,
-                        document.media_asset_sources(),
-                    )?)
-                {
-                    sources.insert(include.path.clone(), include);
-                }
+                let overlay = self.overlay_document(loaded, &file)?;
+                insert_source_files(&mut sources, overlay.provenance(loaded, &file)?);
             }
         }
         Ok(sources.into_values().collect())
@@ -512,6 +653,28 @@ impl ManifestRegistry {
     }
 
     pub(crate) fn plan(&self, target_reference: &str) -> Result<TargetPlan, String> {
+        let resolved = self.resolve(target_reference)?;
+        let selected = &self.manifests[resolved.manifest_index];
+        Ok(TargetPlan {
+            package: selected.manifest.package.clone(),
+            owner: selected.identity.clone(),
+            target: resolved.target,
+            qualified_name: resolved.qualified_name,
+            target_manifest_root: selected.root.clone(),
+            target_manifest: selected.manifest.clone(),
+            base_label: resolved.base_label,
+            base: resolved.base_document.resolved_deck().clone(),
+            base_note_authoring_provenance: resolved.base_document.authoring_provenance().clone(),
+            base_source: resolved.base_source,
+            base_includes: resolved.base_includes,
+            overlays: resolved.overlays,
+            target_expansion: resolved.target_expansion,
+            media_declarations: resolved.media_declarations,
+        })
+    }
+
+    /// Everything [`Self::plan`] checks and expands, without copying the base.
+    pub(crate) fn resolve(&self, target_reference: &str) -> Result<ResolvedTarget, String> {
         let (manifest_index, target) = self.resolve_selected_target(target_reference)?;
         let selected_qualified = self.qualified_target(manifest_index, target);
         let mut blueprint = Blueprint::default();
@@ -527,21 +690,14 @@ impl ManifestRegistry {
             .ok_or_else(|| format!("target {selected_qualified} did not select a base source"))?;
         let base_loaded = &self.manifests[base_manifest_index];
         let base_path = authorize_manifest_path(base_loaded, "base", &base_loaded.manifest.base)?;
-        let base_document = self.base_document(base_loaded, &base_path)?;
-        let base = base_document.resolved_deck().clone();
-        let base_note_authoring_provenance = base_document.authoring_provenance().clone();
-        let base_media_asset_sources = base_document.media_asset_sources().clone();
-        let base_source = source_provenance(base_loaded, base_path.clone(), PlanSourceKind::Base)?;
-        let mut base_includes = included_provenance(base_loaded, base_document.included_sources())?;
-        base_includes.extend(csv_source_provenance(
-            base_loaded,
-            base_document.csv_sources(),
-        )?);
-        base_includes.extend(media_asset_source_provenance(
-            base_loaded,
-            &base_path,
-            base_document.media_asset_sources(),
-        )?);
+        let decoded_base = self.base_document(base_loaded, &base_path)?;
+        let base_document = &decoded_base.document;
+        let base = base_document.resolved_deck();
+        let base_media_asset_sources = base_document.media_asset_sources();
+        let SourceFiles {
+            source: base_source,
+            includes: base_includes,
+        } = decoded_base.provenance(base_loaded, &base_path)?;
 
         let mut inventory = Vec::new();
         for overlay_blueprint in blueprint.overlays {
@@ -552,24 +708,25 @@ impl ManifestRegistry {
                 format!("overlays.{}.file", overlay_blueprint.overlay_id),
                 &entry.file,
             )?;
-            let document =
-                overlay_document_from_package(&file, &loaded.root, &loaded.include_roots)?;
-            inventory.push((overlay_blueprint, file, document));
+            let decoded = self.overlay_document(loaded, &file)?;
+            inventory.push((overlay_blueprint, file, decoded));
         }
-        let has_csv_sources = inventory.iter().any(|(_, _, document)| {
+        let has_csv_sources = inventory.iter().any(|(_, _, decoded)| {
+            let document = &decoded.document;
             !document.csv_translation_sources().is_empty()
                 || !document.csv_sparse_field_sources().is_empty()
         });
         let occurrence_deck = if has_csv_sources {
             let mut current = base.clone();
-            for (overlay_blueprint, file, inventory_document) in &inventory {
-                let document = self.materialize_overlay_document(
+            for (overlay_blueprint, file, decoded) in &inventory {
+                let materialized = self.materialize_overlay_document(
                     overlay_blueprint,
                     file,
-                    inventory_document,
+                    &decoded.document,
                     &current,
                     &current,
                 )?;
+                let document = materialized.as_ref().unwrap_or(&decoded.document);
                 current = current
                     .compose(std::slice::from_ref(document.resolved_overlay()))
                     .map_err(|error| error.to_string())?;
@@ -579,7 +736,7 @@ impl ManifestRegistry {
             None
         };
 
-        let mut current = base.clone();
+        let mut current = occurrence_deck.is_some().then(|| base.clone());
         let mut overlays = Vec::new();
         let media_declaration_source = base_includes
             .iter()
@@ -602,23 +759,28 @@ impl ManifestRegistry {
                 )
             })
             .collect::<BTreeMap<_, _>>();
-        for (overlay_blueprint, file, inventory_document) in inventory {
+        for (overlay_blueprint, file, decoded) in inventory {
             let loaded = &self.manifests[overlay_blueprint.manifest_index];
             let entry = &loaded.manifest.overlays[&overlay_blueprint.overlay_id];
-            let document = if let Some(occurrence_deck) = &occurrence_deck {
-                self.materialize_overlay_document(
+            let materialized = match (&current, &occurrence_deck) {
+                (Some(current), Some(occurrence_deck)) => self.materialize_overlay_document(
                     &overlay_blueprint,
                     &file,
-                    &inventory_document,
-                    &current,
+                    &decoded.document,
+                    current,
                     occurrence_deck,
-                )?
-            } else {
-                inventory_document
+                )?,
+                _ => None,
             };
+            // A materialized overlay comes from its own read, so it is hashed anew.
+            let decoded = match materialized {
+                Some(document) => Arc::new(DecodedSource::from_overlay(loaded, &file, document)),
+                None => decoded,
+            };
+            let document = &decoded.document;
             let overlay = document.resolved_overlay().clone();
-            if occurrence_deck.is_some() {
-                current = current
+            if let Some(deck) = &mut current {
+                *deck = deck
                     .compose(std::slice::from_ref(&overlay))
                     .map_err(|error| error.to_string())?;
             }
@@ -627,14 +789,7 @@ impl ManifestRegistry {
                 overlay_blueprint.manifest_index,
                 &overlay_blueprint.overlay_id,
             );
-            let source = source_provenance(loaded, file.clone(), PlanSourceKind::Overlay { kind })?;
-            let mut includes = included_provenance(loaded, document.included_sources())?;
-            includes.extend(csv_source_provenance(loaded, document.csv_sources())?);
-            includes.extend(media_asset_source_provenance(
-                loaded,
-                &file,
-                document.media_asset_sources(),
-            )?);
+            let SourceFiles { source, includes } = decoded.provenance(loaded, &file)?;
             for (id, change) in &overlay.media_changes {
                 match change.intent {
                     ChangeIntent::Remove => {
@@ -704,17 +859,12 @@ impl ManifestRegistry {
 
         validate_media_declaration_collisions(&selected_qualified, &media_declarations)?;
 
-        let selected = &self.manifests[manifest_index];
-        Ok(TargetPlan {
-            package: selected.manifest.package.clone(),
-            owner: selected.identity.clone(),
+        Ok(ResolvedTarget {
+            manifest_index,
             target: target.to_owned(),
             qualified_name: selected_qualified,
-            target_manifest_root: selected.root.clone(),
-            target_manifest: selected.manifest.clone(),
             base_label: blueprint.base_label,
-            base,
-            base_note_authoring_provenance,
+            base_document: Arc::clone(base_document),
             base_source,
             base_includes,
             overlays,
@@ -723,14 +873,16 @@ impl ManifestRegistry {
         })
     }
 
+    /// The overlay with its CSV sources resolved against the current deck, or
+    /// `None` when it has none and `inventory` is already complete.
     fn materialize_overlay_document(
         &self,
         blueprint: &OverlayBlueprint,
         file: &Path,
-        inventory: &brain_brew_formats::overlay_source_document::OverlaySourceDocument,
+        inventory: &OverlaySourceDocument,
         source_deck: &CanonicalDeck,
         occurrence_deck: &CanonicalDeck,
-    ) -> Result<brain_brew_formats::overlay_source_document::OverlaySourceDocument, String> {
+    ) -> Result<Option<OverlaySourceDocument>, String> {
         let loaded = &self.manifests[blueprint.manifest_index];
         if !inventory.csv_translation_sources().is_empty() {
             overlay_document_from_package_with_source_decks(
@@ -740,6 +892,7 @@ impl ManifestRegistry {
                 source_deck,
                 occurrence_deck,
             )
+            .map(Some)
         } else if !inventory.csv_sparse_field_sources().is_empty() {
             overlay_document_from_package_with_sparse_source_deck(
                 file,
@@ -747,8 +900,9 @@ impl ManifestRegistry {
                 &loaded.include_roots,
                 source_deck,
             )
+            .map(Some)
         } else {
-            Ok(inventory.clone())
+            Ok(None)
         }
     }
 
@@ -979,6 +1133,12 @@ struct OverlayBlueprint {
     origin: OverlayExpansionOrigin,
 }
 
+fn insert_source_files(sources: &mut BTreeMap<PathBuf, SourceProvenance>, files: SourceFiles) {
+    for source in std::iter::once(files.source).chain(files.includes) {
+        sources.insert(source.path.clone(), source);
+    }
+}
+
 fn canonical_manifest_path(path: &Path) -> Result<PathBuf, String> {
     fs::canonicalize(path).map_err(|error| format!("{}: {error}", path.display()))
 }
@@ -1011,7 +1171,16 @@ fn source_precedence(kind: RegistrySourceKind) -> u8 {
     }
 }
 
-fn validate_overlay_catalogs(manifests: &[RegistryManifest]) -> Result<(), String> {
+fn decode_root_base(root: &RegistryManifest) -> Option<DecodedRootBase> {
+    let path = authorize_manifest_path(root, "base", &root.manifest.base).ok()?;
+    let document = canonical_document_from_package(&path, &root.root, &root.include_roots).ok()?;
+    let decoded = DecodedSource::from_base(root, &path, Arc::new(document));
+    Some(((root.path.clone(), path), Arc::new(decoded)))
+}
+
+fn decode_overlay_catalogs(
+    manifests: &[RegistryManifest],
+) -> Result<BTreeMap<PathBuf, Arc<DecodedSource<OverlaySourceDocument>>>, String> {
     let entries = manifests
         .iter()
         .flat_map(|loaded| {
@@ -1034,9 +1203,10 @@ fn validate_overlay_catalogs(manifests: &[RegistryManifest]) -> Result<(), Strin
             .iter()
             .filter_map(|(loaded, _, _, file)| Some((*loaded, file.as_ref().ok()?.as_path())))
             .collect::<Vec<_>>(),
-        |(loaded, file)| overlay_document_from_package(file, &loaded.root, &loaded.include_roots),
+        |(loaded, file)| DecodedSource::overlay(loaded, file),
     )
     .into_iter();
+    let mut documents = BTreeMap::new();
     let mut source_identities = BTreeMap::<PathBuf, String>::new();
     for (loaded, catalog_id, entry, file) in entries {
         let file = file?;
@@ -1061,14 +1231,14 @@ fn validate_overlay_catalogs(manifests: &[RegistryManifest]) -> Result<(), Strin
                 file.display()
             ));
         }
-        let document = decoded.map_err(|error| {
+        let decoded = decoded.map_err(|error| {
             format!(
                 "overlay catalog {catalog_id:?} declared in {} could not decode {}: {error}",
                 loaded.path.display(),
                 file.display()
             )
         })?;
-        let overlay = document.resolved_overlay();
+        let overlay = decoded.document.resolved_overlay();
         if overlay.id.as_str() != catalog_id {
             return Err(format!(
                 "overlay catalog identity mismatch in {} at overlays.{catalog_id}: catalog ID {catalog_id:?} points to {} whose overlay.id is {:?}",
@@ -1087,8 +1257,9 @@ fn validate_overlay_catalogs(manifests: &[RegistryManifest]) -> Result<(), Strin
                 ));
             }
         }
+        documents.insert(file, Arc::new(decoded));
     }
-    Ok(())
+    Ok(documents)
 }
 
 fn overlay_kind_name(kind: OverlayKind) -> &'static str {
@@ -1109,6 +1280,22 @@ fn authorize_manifest_path(
         .authorize_read(&loaded.path, field, raw)
         .map(|path| path.into_path_buf())
         .map_err(|error| error.to_string())
+}
+
+fn source_files(
+    loaded: &RegistryManifest,
+    path: &Path,
+    kind: PlanSourceKind,
+    included: Vec<brain_brew_formats::source_document::IncludedSource>,
+    csv_sources: &[(
+        brain_brew_formats::csv_note_source::CsvSourceRequestKind,
+        brain_brew_formats::csv_note_source::CsvSourceFile,
+    )],
+) -> Result<SourceFiles, String> {
+    let source = source_provenance(loaded, path.to_path_buf(), kind)?;
+    let mut includes = included_provenance(loaded, included)?;
+    includes.extend(csv_source_provenance(loaded, csv_sources)?);
+    Ok(SourceFiles { source, includes })
 }
 
 fn source_provenance(
@@ -1579,5 +1766,128 @@ mod tests {
             fs::canonicalize(root.path().join("media.yaml")).unwrap()
         );
         assert_eq!(plan.compose().unwrap().name, "Patched");
+    }
+
+    /// A package whose base and overlay each read an include, with two targets.
+    fn write_included_workspace(root: &Path) -> PathBuf {
+        fs::write(root.join("description.md"), "Base description\n").unwrap();
+        fs::write(root.join("patched.md"), "Patched description\n").unwrap();
+        fs::write(
+            root.join("deck.yaml"),
+            "deck:\n  id: deck.example\n  name: Example\n  description: !include description.md\nnote_types: {}\nnotes: {}\nmedia: {}\ntombstones: []\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("patch.yaml"),
+            "id: overlay.patch\nkind: patch\ndeck:\n  description:\n    intent: replace\n    value: !include patched.md\n    expected_base:\n      value: |\n        Base description\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("brainbrew.yaml"),
+            "base: deck.yaml\noverlays:\n  overlay.patch:\n    file: patch.yaml\n    kind: patch\ntargets:\n  one:\n    overlays: [overlay.patch]\n  two:\n    overlays: [overlay.patch]\n",
+        )
+        .unwrap();
+        root.join("brainbrew.yaml")
+    }
+
+    #[test]
+    fn plans_and_registered_sources_reuse_the_overlays_decoded_at_load() {
+        let root = tempfile::tempdir().unwrap();
+        let manifest = write_included_workspace(root.path());
+        let registry = ManifestRegistry::load(&manifest, &[], &[]).unwrap();
+        // Any further decode of the overlay would fail on this content.
+        fs::write(root.path().join("patch.yaml"), "not: [an overlay\n").unwrap();
+
+        for target in ["one", "two"] {
+            let deck = registry.plan(target).unwrap().compose().unwrap();
+            assert_eq!(deck.description.trim_end(), "Patched description");
+        }
+        assert_eq!(registry.registered_sources().unwrap().len(), 4);
+
+        // The snapshot belongs to one registry: a new one reads the disk again.
+        let error = ManifestRegistry::load(&manifest, &[], &[])
+            .err()
+            .expect("a new registry decodes the changed overlay");
+        assert!(error.contains("could not decode"), "{error}");
+    }
+
+    #[test]
+    fn source_hashes_describe_the_decoded_bytes_of_the_registry_snapshot() {
+        let root = tempfile::tempdir().unwrap();
+        let manifest = write_included_workspace(root.path());
+        let registry = ManifestRegistry::load(&manifest, &[], &[]).unwrap();
+        let hashes = |plan: &TargetPlan| {
+            plan.sources()
+                .map(|source| {
+                    let name = source.path.file_name().unwrap().to_str().unwrap();
+                    (name.to_owned(), source.sha256.clone())
+                })
+                .collect::<BTreeMap<_, _>>()
+        };
+        let expected = ["deck.yaml", "description.md", "patch.yaml", "patched.md"]
+            .into_iter()
+            .map(|name| {
+                let bytes = fs::read(root.path().join(name)).unwrap();
+                (name.to_owned(), format!("{:x}", Sha256::digest(bytes)))
+            })
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(hashes(&registry.plan("one").unwrap()), expected);
+
+        for name in expected.keys() {
+            let path = root.path().join(name);
+            let changed = format!("{}\n# later edit\n", fs::read_to_string(&path).unwrap());
+            fs::write(&path, changed).unwrap();
+        }
+        assert_eq!(hashes(&registry.plan("two").unwrap()), expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_overlay_path_retargeted_after_load_is_decoded_from_its_new_file() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let manifest = write_included_workspace(root.path());
+        let link = root.path().join("patch.yaml");
+        fs::rename(&link, root.path().join("first.yaml")).unwrap();
+        fs::write(
+            root.path().join("second.yaml"),
+            "id: overlay.patch\nkind: patch\ndeck:\n  description:\n    intent: replace\n    value: Second\n    expected_base:\n      value: |\n        Base description\n",
+        )
+        .unwrap();
+        symlink("first.yaml", &link).unwrap();
+        let registry = ManifestRegistry::load(&manifest, &[], &[]).unwrap();
+        fs::remove_file(&link).unwrap();
+        symlink("second.yaml", &link).unwrap();
+
+        let deck = registry.plan("one").unwrap().compose().unwrap();
+        assert_eq!(deck.description, "Second");
+    }
+
+    #[test]
+    fn manifests_sharing_one_base_file_keep_their_own_provenance() {
+        let root = tempfile::tempdir().unwrap();
+        let manifest = write_included_workspace(root.path());
+        let second = root.path().join("second.yaml");
+        for (path, id) in [(&manifest, "example.first"), (&second, "example.second")] {
+            fs::write(
+                path,
+                format!(
+                    "package:\n  id: {id}\n  version: 1.0.0\nbase: deck.yaml\noverlays: {{}}\ntargets:\n  one:\n    overlays: []\n"
+                ),
+            )
+            .unwrap();
+        }
+        let registry =
+            ManifestRegistry::load(&manifest, std::slice::from_ref(&second), &[]).unwrap();
+
+        for (path, id) in [(&manifest, "example.first"), (&second, "example.second")] {
+            let plan = registry.plan(&format!("{id}:one")).unwrap();
+            assert_eq!(plan.sources().count(), 2);
+            for source in plan.sources() {
+                assert_eq!(source.package.as_ref().unwrap().id, id);
+                assert_eq!(source.manifest, fs::canonicalize(path).unwrap());
+            }
+        }
     }
 }

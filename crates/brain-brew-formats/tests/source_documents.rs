@@ -7,7 +7,9 @@ use brain_brew_formats::canonical_source_document::{
 use brain_brew_formats::overlay_source_document::{
     OverlaySourceDocument, SourceTranslationImpact, TranslationDecision, TranslationStubs,
 };
-use brain_brew_formats::source_document::{EditLocation, SourceFile, SourceProvenance};
+use brain_brew_formats::source_document::{
+    EditLocation, MediaHashEdit, SourceFile, SourceProvenance,
+};
 
 fn sid(value: &str) -> StableId {
     StableId::new(value).unwrap()
@@ -901,4 +903,196 @@ fn source_document_duplicate_keys_report_the_strict_duplicate_key_error() {
     let message = error.to_string();
     assert!(message.contains("duplicate key \"name\""), "{message}");
     assert!(!message.contains("duplicate entry"), "{message}");
+}
+
+fn hash_edit(media_id: &str, expected_path: &str, sha256: &str) -> MediaHashEdit {
+    MediaHashEdit {
+        media_id: sid(media_id),
+        expected_path: expected_path.to_owned(),
+        sha256: sha256.to_owned(),
+    }
+}
+
+const THREE_MEDIA: &str = "media.a:\n  path: a.svg\n  sha256: old-a\nmedia.flag:\n  path: flag.svg\n  sha256: old-flag\nmedia.z:\n  path: z.svg\n  sha256: old-z\n";
+
+fn canonical_with_three_media(included: bool) -> CanonicalSourceDocument {
+    let root = if included {
+        deck_source()
+    } else {
+        let inline = THREE_MEDIA
+            .lines()
+            .map(|line| format!("  {line}\n"))
+            .collect::<String>();
+        deck_source().replace("media: !include media.yaml\n", &format!("media:\n{inline}"))
+    };
+    CanonicalSourceDocument::parse_with_includes(source("deck.yaml", root), |request| match request
+        .target()
+    {
+        "media.yaml" => Ok(source("media.yaml", THREE_MEDIA)),
+        other => Ok(load_include(other)),
+    })
+    .unwrap()
+}
+
+fn overlay_with_three_media() -> OverlaySourceDocument {
+    let media = ["a", "flag", "z"]
+        .map(|id| {
+            format!("  media.{id}:\n    intent: add\n    path: {id}.svg\n    sha256: old-{id}\n")
+        })
+        .concat();
+    OverlaySourceDocument::parse(source(
+        "overlays/media.yaml",
+        format!("id: overlay.media\nkind: extension\nmedia:\n{media}"),
+    ))
+    .unwrap()
+}
+
+/// Batches whose outcome must not depend on validating once instead of per edit.
+///
+/// Validation never reads a hash value, so no edit can make a valid document
+/// invalid, even for a moment. The values that are not SHA-256 digests pin that:
+/// if validation starts reading hashes, these batches need a new decision.
+fn media_hash_batches() -> Vec<Vec<MediaHashEdit>> {
+    vec![
+        vec![],
+        vec![hash_edit("media.flag", "flag.svg", "new-flag")],
+        vec![
+            hash_edit("media.z", "z.svg", "new-z"),
+            hash_edit("media.a", "a.svg", "new-a"),
+        ],
+        // Two edits to one entry: the last one wins.
+        vec![
+            hash_edit("media.a", "a.svg", "first"),
+            hash_edit("media.flag", "flag.svg", "new-flag"),
+            hash_edit("media.a", "a.svg", "second"),
+        ],
+        // Odd intermediate values that a later edit replaces, or that stay.
+        vec![
+            hash_edit("media.a", "a.svg", ""),
+            hash_edit("media.a", "a.svg", "new-a"),
+            hash_edit("media.flag", "flag.svg", "NOT A HASH: \n- x"),
+            hash_edit("media.z", "z.svg", ""),
+        ],
+        // The first bad edit is reported, whichever kind it is.
+        vec![
+            hash_edit("media.a", "a.svg", "new-a"),
+            hash_edit("media.flag", "wrong.svg", "new-flag"),
+            hash_edit("media.missing", "a.svg", "new"),
+        ],
+        vec![
+            hash_edit("media.a", "a.svg", "new-a"),
+            hash_edit("media.missing", "a.svg", "new"),
+            hash_edit("media.flag", "wrong.svg", "new-flag"),
+        ],
+    ]
+}
+
+/// Compare every batch with the same edits made one at a time, and return the
+/// error texts. A failed batch must leave the document as it was.
+macro_rules! assert_batch_matches_single_edits {
+    ($document:expr) => {{
+        let original = $document;
+        let mut failures = Vec::new();
+        for edits in media_hash_batches() {
+            let mut single = original.clone();
+            let expected = edits.iter().try_for_each(|edit| {
+                single
+                    .set_media_hash(&edit.media_id, &edit.expected_path, &edit.sha256)
+                    .map(|_| ())
+                    .map_err(|error| error.to_string())
+            });
+            let mut batch = original.clone();
+            let actual = batch
+                .set_media_hashes(&edits)
+                .map(|_| ())
+                .map_err(|error| error.to_string());
+
+            assert_eq!(actual, expected, "{edits:?}");
+            let expected_document = match expected {
+                Ok(()) => &single,
+                Err(error) => {
+                    failures.push(error);
+                    &original
+                }
+            };
+            assert_eq!(
+                batch.emit().unwrap(),
+                expected_document.emit().unwrap(),
+                "{edits:?}"
+            );
+        }
+        failures
+    }};
+}
+
+#[test]
+fn canonical_media_hash_batch_matches_single_edits_for_inline_and_included_media() {
+    assert_eq!(
+        assert_batch_matches_single_edits!(canonical_with_three_media(false)),
+        [
+            "deck.yaml (fixture.workspace):media.media.flag.sha256: expected media path \"wrong.svg\", found \"flag.svg\"",
+            "deck.yaml (fixture.workspace):media.media.missing.sha256: media ID media.missing is not declared",
+        ]
+    );
+    assert_eq!(
+        assert_batch_matches_single_edits!(canonical_with_three_media(true)),
+        [
+            "deck.yaml (fixture.workspace):media.media.flag.sha256: expected media path \"wrong.svg\", found \"flag.svg\"",
+            "deck.yaml (fixture.workspace):media.media.missing.sha256: media ID media.missing is not declared in the included media map",
+        ]
+    );
+}
+
+#[test]
+fn overlay_media_hash_batch_matches_single_edits() {
+    assert_eq!(
+        assert_batch_matches_single_edits!(overlay_with_three_media()),
+        [
+            "overlays/media.yaml (fixture.workspace):media.media.flag.sha256: expected media path \"wrong.svg\", found \"flag.svg\"",
+            "overlays/media.yaml (fixture.workspace):media.media.missing.sha256: overlay media payload is not present",
+        ]
+    );
+}
+
+#[test]
+fn media_hash_batch_reports_the_edited_file_and_writes_every_entry() {
+    let edits = [
+        hash_edit("media.a", "a.svg", "new-a"),
+        hash_edit("media.z", "z.svg", "new-z"),
+    ];
+
+    let mut included = canonical_with_three_media(true);
+    assert_eq!(
+        included.set_media_hashes(&edits).unwrap(),
+        EditLocation::Included(
+            SourceProvenance::new("media.yaml").with_source_root("fixture.workspace")
+        )
+    );
+    let emission = included.emit().unwrap();
+    assert_eq!(emission.root().text(), deck_source());
+    assert_eq!(
+        emission.included_source("media.yaml").unwrap().text(),
+        THREE_MEDIA
+            .replace("old-a", "new-a")
+            .replace("old-z", "new-z")
+    );
+
+    let mut inline = canonical_with_three_media(false);
+    let mut overlay = overlay_with_three_media();
+    assert_eq!(inline.set_media_hashes(&edits).unwrap(), EditLocation::Root);
+    assert_eq!(
+        overlay.set_media_hashes(&edits).unwrap(),
+        EditLocation::Root
+    );
+    for emission in [inline.emit().unwrap(), overlay.emit().unwrap()] {
+        assert!(emission.included().is_empty());
+        for hash in ["new-a", "old-flag", "new-z"] {
+            assert!(
+                emission
+                    .root()
+                    .text()
+                    .contains(&format!("sha256: {hash}\n"))
+            );
+        }
+    }
 }

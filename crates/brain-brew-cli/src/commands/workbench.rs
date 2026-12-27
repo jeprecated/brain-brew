@@ -1,3 +1,4 @@
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Write};
@@ -44,10 +45,10 @@ use crate::commands::translation_overlay::sanitize_lenient_translation_overlay;
 use crate::help;
 use crate::io::{canonical_source_document, manifest_root, overlay_source_document, read_manifest};
 use crate::media_ownership::MediaRootSelections;
-use crate::path_authorization::PathAuthorizer;
+use crate::path_authorization::{PathAuthorizer, PathResolutions, ResolutionLog, resolve_path};
 use crate::planner::{
     ManifestRegistry, MediaDeclarationProvenance, PlannedOverlay, RegistrySourceKind,
-    SourceProvenance as PlannedSourceProvenance, plan_manifest_target,
+    SourceProvenance as PlannedSourceProvenance, TargetPlan, plan_manifest_target,
 };
 use crate::workspace_mutation::{PlannedWorkspaceFile, commit_workspace_files, recover_workspace};
 
@@ -647,6 +648,80 @@ struct FileSignature {
     sha256: String,
 }
 
+/// Every file, path lookup, and lockfile a registry load depends on. While they
+/// are unchanged, loading the workspace again would give the same result.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct WorkspaceInputs {
+    /// Manifests first, then the sources they register.
+    sources: Vec<TrackedSource>,
+    file_signatures: BTreeMap<PathBuf, Option<FileSignature>>,
+    /// Lookups that found nothing are kept too: a new file there would win.
+    resolutions: PathResolutions,
+    /// Whether the lockfile beside each manifest exists.
+    lockfiles: BTreeMap<PathBuf, bool>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct TrackedSource {
+    path: PathBuf,
+    package: Option<String>,
+    package_root: PathBuf,
+    source_kind: &'static str,
+}
+
+impl WorkspaceInputs {
+    /// Read the same inputs again without decoding any of them.
+    fn observe(&self) -> Self {
+        Self {
+            sources: self.sources.clone(),
+            file_signatures: file_signatures(self.file_signatures.keys().cloned()),
+            resolutions: self
+                .resolutions
+                .keys()
+                .map(|path| (path.clone(), resolve_path(path)))
+                .collect(),
+            lockfiles: lockfile_presence(self.lockfiles.keys().cloned()),
+        }
+    }
+
+    /// A load verifies the content hash of each locked package tree, which
+    /// `observe` does not, so a locked workspace is loaded on every request.
+    fn is_locked(&self) -> bool {
+        self.lockfiles.values().any(|exists| *exists)
+    }
+}
+
+fn file_signatures(
+    paths: impl Iterator<Item = PathBuf>,
+) -> BTreeMap<PathBuf, Option<FileSignature>> {
+    paths
+        .map(|path| {
+            let signature = fs::read(&path).ok().map(|bytes| FileSignature {
+                sha256: format!("{:x}", Sha256::digest(bytes)),
+            });
+            (path, signature)
+        })
+        .collect()
+}
+
+fn lockfile_presence(paths: impl Iterator<Item = PathBuf>) -> BTreeMap<PathBuf, bool> {
+    paths
+        .map(|path| {
+            let exists = path.exists();
+            (path, exists)
+        })
+        .collect()
+}
+
+#[derive(Clone)]
+struct TrackedInputs {
+    inputs: Arc<WorkspaceInputs>,
+    /// The inputs were identical before and after the load that listed them, so
+    /// the list belongs to these hashes. Otherwise a file changed meanwhile and
+    /// the list may miss an include: the next request loads again.
+    settled: bool,
+}
+
 #[derive(Clone)]
 struct CachedValue<T> {
     generation: u64,
@@ -660,12 +735,19 @@ struct SelectionCacheKey {
     overlay_label: String,
 }
 
+/// The part of a selection that only the manifest decides.
+struct SelectionLabels {
+    key: SelectionCacheKey,
+    target_reference: String,
+    overlay_id: String,
+}
+
 struct WorkspaceCache {
     generation: u64,
     manifest: FederatedDeckManifest,
-    file_signatures: BTreeMap<PathBuf, Option<FileSignature>>,
+    tracked: Option<TrackedInputs>,
     declared_media_paths: Option<CachedValue<BTreeMap<String, MediaDeclarationProvenance>>>,
-    selected_contexts: BTreeMap<SelectionCacheKey, CachedValue<SelectedTranslationContext>>,
+    selected_contexts: BTreeMap<SelectionCacheKey, CachedValue<Arc<SelectedTranslationContext>>>,
 }
 
 impl WorkspaceCache {
@@ -673,7 +755,7 @@ impl WorkspaceCache {
         Self {
             generation: 0,
             manifest,
-            file_signatures: BTreeMap::new(),
+            tracked: None,
             declared_media_paths: None,
             selected_contexts: BTreeMap::new(),
         }
@@ -737,77 +819,135 @@ impl WorkspaceMetadata {
         Ok((manifest, bytes))
     }
 
+    /// Bring the cache up to date with the files on disk. Unchanged inputs are
+    /// only re-read and hashed; a failed load is reported and never cached.
     fn ensure_fresh_cache(&self) -> WorkbenchCoreResult<()> {
-        let (generation, manifest, previous_signatures) = {
+        let (generation, previous) = {
             let cache = self.cache.blocking_read();
-            (
-                cache.generation,
-                cache.manifest.clone(),
-                cache.file_signatures.clone(),
-            )
+            (cache.generation, cache.tracked.clone())
         };
-        let current_signatures = self.tracked_file_signatures(&manifest)?;
-        if previous_signatures.is_empty() {
-            let mut cache = self.cache.blocking_write();
-            if cache.file_signatures.is_empty() {
-                cache.file_signatures = self.tracked_file_signatures(&cache.manifest)?;
-            }
-            return Ok(());
-        }
-        if current_signatures == previous_signatures {
+        let observed = previous.as_ref().map(|tracked| tracked.inputs.observe());
+        if let (Some(previous), Some(observed)) = (&previous, &observed)
+            && previous.settled
+            && *observed == *previous.inputs
+            && !observed.is_locked()
+        {
             return Ok(());
         }
 
-        let manifest_changed = current_signatures.get(&self.manifest_path)
-            != previous_signatures.get(&self.manifest_path);
-        let refreshed_manifest = if manifest_changed {
-            read_manifest(&self.manifest_path)?
-        } else {
-            manifest
-        };
-        let refreshed_signatures = self.tracked_file_signatures(&refreshed_manifest)?;
+        let refreshed = self.load_tracked_inputs(observed)?;
+        let mut refreshed_manifest = None;
+        if let Some(previous) = &previous
+            && refreshed.inputs.file_signatures.get(&self.manifest_path)
+                != previous.inputs.file_signatures.get(&self.manifest_path)
+        {
+            refreshed_manifest = Some(read_manifest(&self.manifest_path)?);
+        }
 
         let mut cache = self.cache.blocking_write();
-        if cache.generation == generation && cache.file_signatures == previous_signatures {
+        if let Some(current) = &cache.tracked
+            && (cache.generation != generation || previous.is_none())
+        {
+            // Another request refreshed first, perhaps from older files.
+            if current.inputs == refreshed.inputs {
+                return Ok(());
+            }
+            drop(cache);
+            return self.ensure_fresh_cache();
+        }
+        if previous.is_some_and(|previous| previous.inputs != refreshed.inputs) {
             cache.generation += 1;
-            cache.manifest = refreshed_manifest;
-            cache.file_signatures = refreshed_signatures;
             cache.clear_generation_caches();
         }
+        if let Some(manifest) = refreshed_manifest {
+            cache.manifest = manifest;
+        }
+        cache.tracked = Some(refreshed);
         Ok(())
     }
 
     fn invalidate_workspace_cache_after_write(&self) -> WorkbenchCoreResult<()> {
+        let previous = self.cache.blocking_read().tracked.clone();
+        let tracked =
+            self.load_tracked_inputs(previous.map(|previous| previous.inputs.observe()))?;
         let manifest = read_manifest(&self.manifest_path)?;
-        let signatures = self.tracked_file_signatures(&manifest)?;
         let mut cache = self.cache.blocking_write();
         cache.generation += 1;
         cache.manifest = manifest;
-        cache.file_signatures = signatures;
+        cache.tracked = Some(tracked);
         cache.clear_generation_caches();
         Ok(())
     }
 
-    fn tracked_file_signatures(
+    /// Load the workspace to list its inputs. `observed` is their state just
+    /// before; when the load does not confirm it, a second load has to agree
+    /// with the first.
+    fn load_tracked_inputs(
         &self,
-        manifest: &FederatedDeckManifest,
-    ) -> WorkbenchCoreResult<BTreeMap<PathBuf, Option<FileSignature>>> {
-        let paths =
-            authorized_manifest_source_files(&self.manifest_path, &self.manifest_root, manifest)?;
-        Ok(paths
-            .into_iter()
-            .map(|path| {
-                let signature = fs::read(&path).ok().map(|bytes| FileSignature {
-                    sha256: format!("{:x}", Sha256::digest(bytes)),
-                });
-                (path, signature)
+        observed: Option<WorkspaceInputs>,
+    ) -> WorkbenchCoreResult<TrackedInputs> {
+        let mut inputs = self.load_inputs()?;
+        let mut settled = observed.as_ref() == Some(&inputs);
+        if !settled {
+            let confirmed = self.load_inputs()?;
+            settled = confirmed == inputs;
+            inputs = confirmed;
+        }
+        Ok(TrackedInputs {
+            inputs: Arc::new(inputs),
+            settled,
+        })
+    }
+
+    fn load_inputs(&self) -> WorkbenchCoreResult<WorkspaceInputs> {
+        let (loaded, mut resolutions) = ResolutionLog::record(|| {
+            let registry = ManifestRegistry::load(&self.manifest_path, &[], &[])?;
+            let registered = registry.registered_sources()?;
+            Ok::<_, String>((registry, registered))
+        });
+        let (registry, registered) = loaded?;
+        resolutions.insert(
+            self.manifest_path.clone(),
+            resolve_path(&self.manifest_path),
+        );
+        let sources = registry
+            .manifests()
+            .iter()
+            .map(|loaded| TrackedSource {
+                path: loaded.path.clone(),
+                package: loaded.identity.as_ref().map(|package| package.id.clone()),
+                package_root: loaded.root.clone(),
+                source_kind: loaded.discovery.ownership_name(),
             })
-            .collect())
+            .chain(registered.into_iter().map(|source| TrackedSource {
+                path: source.path,
+                package: source.package.map(|package| package.id),
+                package_root: source.package_root,
+                source_kind: source.registry_source.ownership_name(),
+            }))
+            .collect::<Vec<_>>();
+        Ok(WorkspaceInputs {
+            file_signatures: file_signatures(sources.iter().map(|source| source.path.clone())),
+            resolutions,
+            lockfiles: lockfile_presence(
+                registry
+                    .manifests()
+                    .iter()
+                    .map(|loaded| loaded.root.join("brainbrew.lock")),
+            ),
+            sources,
+        })
     }
 
     fn workspace_json(&self) -> WorkbenchCoreResult<Value> {
         let manifest = self.current_manifest()?;
-        let fingerprints = file_fingerprints(&self.manifest_path, &self.manifest_root, &manifest)?;
+        let tracked = self.cache.blocking_read().tracked.clone();
+        let fingerprints = file_fingerprints(
+            &self.manifest_root,
+            tracked
+                .as_ref()
+                .map_or(&[], |tracked| tracked.inputs.sources.as_slice()),
+        )?;
         Ok(json!({
             "manifest": self.manifest_path.display().to_string(),
             "manifest_root": self.manifest_root.display().to_string(),
@@ -865,7 +1005,13 @@ impl WorkspaceMetadata {
             query.target.as_deref(),
             query.overlay.as_deref(),
         )?;
-        let detail = note_pivot_json_from_context(&context, &manifest, None, Some(note));
+        let detail = note_pivot_json_from_context(
+            &context,
+            &RenderedDecks::new(&context),
+            &manifest,
+            None,
+            Some(note),
+        );
         if detail["notes"].as_array().is_none_or(Vec::is_empty) {
             return Err(WorkbenchError::not_found(format!("unknown note {note:?}")));
         }
@@ -935,6 +1081,7 @@ impl WorkspaceMetadata {
         )?;
         Ok(note_pivot_json_from_context(
             &context,
+            &RenderedDecks::new(&context),
             &manifest,
             query.filter.as_deref(),
             query.note.as_deref(),
@@ -954,6 +1101,7 @@ impl WorkspaceMetadata {
         )?;
         Ok(source_string_pivot_json_from_context(
             &context,
+            &RenderedDecks::new(&context),
             &manifest,
             query.source.as_deref(),
             query.content_group.as_deref(),
@@ -971,6 +1119,7 @@ impl WorkspaceMetadata {
         )?;
         Ok(card_pivot_json_from_context(
             &context,
+            &RenderedDecks::new(&context),
             &manifest,
             query.card.as_deref(),
             query.filter.as_deref(),
@@ -997,6 +1146,7 @@ impl WorkspaceMetadata {
             query.target.as_deref(),
             query.overlay.as_deref(),
         )?;
+        let rendered = RenderedDecks::new(&context);
         Ok(json!({
             "language": {
                 "code": context.selection.language_code,
@@ -1015,9 +1165,10 @@ impl WorkspaceMetadata {
                 .iter()
                 .flat_map(|row| content_group_badges_for_note(&context.source_deck, &row.note_id))
                 .collect::<BTreeSet<_>>(),
-            "note_pivot": note_pivot_json_from_context(&context, &manifest, None, None),
+            "note_pivot": note_pivot_json_from_context(&context, &rendered, &manifest, None, None),
             "source_string_pivot": source_string_pivot_json_from_context(
                 &context,
+                &rendered,
                 &manifest,
                 query.source.as_deref(),
                 query.content_group.as_deref(),
@@ -1025,6 +1176,7 @@ impl WorkspaceMetadata {
             ),
             "card_pivot": card_pivot_json_from_context(
                 &context,
+                &rendered,
                 &manifest,
                 query.card.as_deref(),
                 None,
@@ -1140,27 +1292,38 @@ impl WorkspaceMetadata {
             .collect::<Vec<_>>();
         let mut translation_groups = BTreeMap::<
             (String, String, String),
-            (SelectedTranslationContext, Vec<StagedWorkbenchEdit>),
+            (Arc<SelectedTranslationContext>, Vec<StagedWorkbenchEdit>),
         >::new();
+        let mut group_keys = BTreeMap::new();
         for edit in request
             .edits
             .iter()
             .filter(|edit| edit.kind == WorkbenchEditKind::Translation)
         {
-            let group_context = self.selected_translation_context(
-                &manifest,
+            let scope = (
                 edit.language.as_deref().or(request.language.as_deref()),
                 edit.target.as_deref().or(request.target.as_deref()),
                 edit.overlay.as_deref().or(request.overlay.as_deref()),
-            )?;
-            let key = (
-                group_context.selection.language_code.clone(),
-                group_context.selection.target_label.clone(),
-                group_context.selection.overlay_label.clone(),
             );
+            let key = match group_keys.entry(scope) {
+                Entry::Occupied(known) => known.into_mut(),
+                Entry::Vacant(unknown) => {
+                    let group_context =
+                        self.selected_translation_context(&manifest, scope.0, scope.1, scope.2)?;
+                    let key = (
+                        group_context.selection.language_code.clone(),
+                        group_context.selection.target_label.clone(),
+                        group_context.selection.overlay_label.clone(),
+                    );
+                    translation_groups
+                        .entry(key.clone())
+                        .or_insert_with(|| (group_context, Vec::new()));
+                    unknown.insert(key)
+                }
+            };
             translation_groups
-                .entry(key)
-                .or_insert_with(|| (group_context, Vec::new()))
+                .get_mut(key)
+                .expect("every known edit scope has a translation group")
                 .1
                 .push(edit.clone());
         }
@@ -1525,17 +1688,16 @@ impl WorkspaceMetadata {
         language: Option<&str>,
         target_label: Option<&str>,
         overlay_label: Option<&str>,
-    ) -> WorkbenchCoreResult<SelectedTranslationContext> {
-        let selection =
+    ) -> WorkbenchCoreResult<Arc<SelectedTranslationContext>> {
+        let labels =
             self.select_translation_target(manifest, language, target_label, overlay_label)?;
-        let key = SelectionCacheKey {
-            language_code: selection.language_code.clone(),
-            target_label: selection.target_label.clone(),
-            overlay_label: selection.overlay_label.clone(),
-        };
-        let (generation, cached) = {
+        let (generation, tracked, cached) = {
             let cache = self.cache.blocking_read();
-            (cache.generation, cache.selected_contexts.get(&key).cloned())
+            (
+                cache.generation,
+                cache.tracked.clone(),
+                cache.selected_contexts.get(&labels.key).cloned(),
+            )
         };
         if let Some(cached) = cached
             && cached.generation == generation
@@ -1543,14 +1705,19 @@ impl WorkspaceMetadata {
             return Ok(cached.value);
         }
 
-        let context = self.build_selected_translation_context(selection)?;
+        let key = labels.key.clone();
+        let (context, read_tracked_inputs) =
+            self.build_selected_translation_context(manifest, labels, tracked.as_ref())?;
+        let context = Arc::new(context);
         let mut cache = self.cache.blocking_write();
         if let Some(cached) = cache.selected_contexts.get(&key)
             && cached.generation == cache.generation
         {
             return Ok(cached.value.clone());
         }
-        if cache.generation == generation {
+        // A context built while its files or manifest were replaced answers this
+        // request, but must not answer later ones.
+        if cache.generation == generation && read_tracked_inputs && cache.manifest == *manifest {
             cache.selected_contexts.insert(
                 key,
                 CachedValue {
@@ -1562,17 +1729,29 @@ impl WorkspaceMetadata {
         Ok(context)
     }
 
+    /// Also returns whether the plan read exactly the `tracked` file contents.
     fn build_selected_translation_context(
         &self,
-        selection: WorkbenchSelection,
-    ) -> WorkbenchCoreResult<SelectedTranslationContext> {
+        manifest: &FederatedDeckManifest,
+        labels: SelectionLabels,
+        tracked: Option<&TrackedInputs>,
+    ) -> WorkbenchCoreResult<(SelectedTranslationContext, bool)> {
         let plan = plan_manifest_target(
             &self.manifest_path,
-            &selection.target_id,
+            &labels.target_reference,
             &[],
             &[],
             &crate::package_resolver::DiscoveryPolicy::default(),
         )?;
+        let read_tracked_inputs = tracked.is_some_and(|tracked| {
+            plan.sources().all(|source| {
+                matches!(
+                    tracked.inputs.file_signatures.get(&source.path),
+                    Some(Some(signature)) if signature.sha256 == source.sha256
+                )
+            })
+        });
+        let selection = self.planned_selection(manifest, labels, &plan)?;
         let mut current = plan.base.clone();
         let mut diagnostic_overlays = Vec::new();
         let mut selected_source_deck = None;
@@ -1646,7 +1825,7 @@ impl WorkspaceMetadata {
             ))
             .into());
         };
-        Ok(SelectedTranslationContext {
+        let context = SelectedTranslationContext {
             selection: WorkbenchSelection {
                 overlay_file: selected_file,
                 overlay_display_file: selected_display_file,
@@ -1662,16 +1841,18 @@ impl WorkspaceMetadata {
             target_deck: current,
             report,
             final_report,
-        })
+        };
+        Ok((context, read_tracked_inputs))
     }
 
+    /// Resolve request labels from the manifest alone, without reading any source.
     fn select_translation_target(
         &self,
         manifest: &FederatedDeckManifest,
         language: Option<&str>,
         target_label: Option<&str>,
         overlay_label: Option<&str>,
-    ) -> WorkbenchCoreResult<WorkbenchSelection> {
+    ) -> WorkbenchCoreResult<SelectionLabels> {
         let (language_code, language_entry) = if let Some(language) = language {
             let entry = manifest.languages.get(language).ok_or_else(|| {
                 WorkbenchError::not_found(format!("unknown language {language:?}"))
@@ -1752,13 +1933,34 @@ impl WorkspaceMetadata {
                 .map(|package| format!("{}:{target_id}", package.id))
                 .unwrap_or_else(|| target_id.clone())
         };
-        let plan = plan_manifest_target(
-            &self.manifest_path,
-            &target_reference,
-            &[],
-            &[],
-            &crate::package_resolver::DiscoveryPolicy::default(),
-        )?;
+        Ok(SelectionLabels {
+            key: SelectionCacheKey {
+                language_code,
+                target_label,
+                overlay_label,
+            },
+            target_reference,
+            overlay_id,
+        })
+    }
+
+    fn planned_selection(
+        &self,
+        manifest: &FederatedDeckManifest,
+        labels: SelectionLabels,
+        plan: &TargetPlan,
+    ) -> WorkbenchCoreResult<WorkbenchSelection> {
+        let SelectionLabels {
+            key:
+                SelectionCacheKey {
+                    language_code,
+                    target_label,
+                    overlay_label,
+                },
+            overlay_id,
+            ..
+        } = labels;
+        let language_entry = &manifest.languages[&language_code];
         let planned_overlay = plan
             .overlays
             .iter()
@@ -1787,7 +1989,7 @@ impl WorkspaceMetadata {
             language_code,
             language_display_name: language_entry.display_name.clone(),
             target_label,
-            target_id: plan.qualified_name,
+            target_id: plan.qualified_name.clone(),
             overlay_label,
             overlay_id,
             overlay_file,
@@ -2175,6 +2377,40 @@ struct SelectedTranslationContext {
     report: brain_brew_core::TranslationCoverageReport,
     /// Final-stack totals use the same pure-core resolver as verification.
     final_report: TranslationStackCoverageReport,
+}
+
+/// The source and target deck of one request with their variables rendered. Card
+/// previews need the whole rendered deck, so each deck is rendered at most once.
+struct RenderedDecks<'a> {
+    context: &'a SelectedTranslationContext,
+    source: std::cell::OnceCell<Result<CanonicalDeck, String>>,
+    target: std::cell::OnceCell<Result<CanonicalDeck, String>>,
+}
+
+impl<'a> RenderedDecks<'a> {
+    fn new(context: &'a SelectedTranslationContext) -> Self {
+        Self {
+            context,
+            source: std::cell::OnceCell::new(),
+            target: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn source(&self) -> &Result<CanonicalDeck, String> {
+        self.source
+            .get_or_init(|| render_deck(&self.context.source_deck))
+    }
+
+    fn target(&self) -> &Result<CanonicalDeck, String> {
+        self.target
+            .get_or_init(|| render_deck(&self.context.target_deck))
+    }
+}
+
+fn render_deck(deck: &CanonicalDeck) -> Result<CanonicalDeck, String> {
+    #[cfg(test)]
+    tests::DECK_RENDERS.set(tests::DECK_RENDERS.get() + 1);
+    deck.render_variables().map_err(|error| error.to_string())
 }
 
 #[derive(Clone, Debug)]
@@ -2824,6 +3060,7 @@ fn optional_metadata_list_json_from_context(
 
 fn note_pivot_json_from_context(
     context: &SelectedTranslationContext,
+    rendered: &RenderedDecks,
     manifest: &FederatedDeckManifest,
     filter: Option<&str>,
     selected_note: Option<&str>,
@@ -2841,7 +3078,7 @@ fn note_pivot_json_from_context(
         &context.source_deck,
         &context.target_deck,
         context,
-        &entries_by_path,
+        rendered,
         &source_counts,
         filter,
         selected_note,
@@ -2952,6 +3189,7 @@ fn optional_metadata_json_from_context(
 
 fn source_string_pivot_json_from_context(
     context: &SelectedTranslationContext,
+    rendered: &RenderedDecks,
     manifest: &FederatedDeckManifest,
     selected_source: Option<&str>,
     content_group_filter: Option<&str>,
@@ -3015,7 +3253,7 @@ fn source_string_pivot_json_from_context(
         .map(|source| {
             rows.iter()
                 .filter(|row| row.source == source)
-                .map(|row| source_string_occurrence_json(context, row))
+                .map(|row| source_string_occurrence_json(context, rendered, row))
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
@@ -3053,6 +3291,7 @@ fn source_string_pivot_json_from_context(
 
 fn card_pivot_json_from_context(
     context: &SelectedTranslationContext,
+    rendered: &RenderedDecks,
     manifest: &FederatedDeckManifest,
     selected_card: Option<&str>,
     filter: Option<&str>,
@@ -3082,7 +3321,7 @@ fn card_pivot_json_from_context(
     let selected = selected_card_id
         .as_deref()
         .and_then(|card_id| cards.iter().find(|card| card.card_id == card_id))
-        .map(|card| card_detail_json(context, card));
+        .map(|card| card_detail_json(context, rendered, card));
     let content_groups = cards
         .iter()
         .flat_map(|card| card.content_group_badges.iter().cloned())
@@ -3235,7 +3474,11 @@ fn card_summary_json(card: &ProducedCardRow) -> Value {
     })
 }
 
-fn card_detail_json(context: &SelectedTranslationContext, card: &ProducedCardRow) -> Value {
+fn card_detail_json(
+    context: &SelectedTranslationContext,
+    rendered: &RenderedDecks,
+    card: &ProducedCardRow,
+) -> Value {
     let target_fields = context
         .target_deck
         .resolved_field_graph()
@@ -3286,20 +3529,20 @@ fn card_detail_json(context: &SelectedTranslationContext, card: &ProducedCardRow
         "status": card.status,
         "content_group_badges": card.content_group_badges,
         "fields": fields,
-        "source_preview": source_note.and_then(|note| source_note_type.map(|note_type| render_single_note_card(&context.source_deck, note, note_type, &card.template_id))),
-        "target_preview": target_note.and_then(|note| target_note_type.map(|note_type| render_single_note_card(&context.target_deck, note, note_type, &card.template_id))),
+        "source_preview": source_note.and_then(|note| source_note_type.map(|note_type| render_single_note_card(rendered.source(), note, note_type, &card.template_id))),
+        "target_preview": target_note.and_then(|note| target_note_type.map(|note_type| render_single_note_card(rendered.target(), note, note_type, &card.template_id))),
     })
 }
 
 fn render_single_note_card(
-    deck: &CanonicalDeck,
+    rendered_deck: &Result<CanonicalDeck, String>,
     note: &Note,
     note_type: &NoteType,
     template_id: &StableId,
 ) -> Value {
-    let rendered_deck = match deck.render_variables() {
+    let rendered_deck = match rendered_deck {
         Ok(rendered) => rendered,
-        Err(error) => return json!({ "error": error.to_string(), "cards": [] }),
+        Err(error) => return json!({ "error": error, "cards": [] }),
     };
     let rendered_note = rendered_deck.notes.get(&note.id).unwrap_or(note);
     let rendered_note_type = rendered_deck
@@ -3416,6 +3659,7 @@ fn source_string_groups(
 
 fn source_string_occurrence_json(
     context: &SelectedTranslationContext,
+    rendered: &RenderedDecks,
     row: &MainFieldRow,
 ) -> Value {
     let target_fields = context
@@ -3454,8 +3698,8 @@ fn source_string_occurrence_json(
         "source_capability": source_capability,
         "translation_capability": translation_capability,
         "controls": ["direct", "contextual", "no_change"],
-        "source_preview": note.and_then(|note| source_note_type.map(|note_type| render_note_cards(&context.source_deck, note, note_type))),
-        "target_preview": target_note.and_then(|note| target_note_type.map(|note_type| render_note_cards(&context.target_deck, note, note_type))),
+        "source_preview": note.and_then(|note| source_note_type.map(|note_type| render_note_cards(rendered.source(), note, note_type))),
+        "target_preview": target_note.and_then(|note| target_note_type.map(|note_type| render_note_cards(rendered.target(), note, note_type))),
     })
 }
 
@@ -4053,6 +4297,32 @@ fn path_matches_pattern(pattern: &str, path: &str) -> bool {
     pattern_index == pattern.len()
 }
 
+/// Coverage entries ordered by path. All paths with a common prefix are
+/// neighbours in that order, so finding them does not scan the other entries.
+struct EntriesByPathPrefix<'a>(Vec<(usize, &'a TranslationCoverageEntry)>);
+
+impl<'a> EntriesByPathPrefix<'a> {
+    fn new(entries: &'a [TranslationCoverageEntry]) -> Self {
+        let mut ordered = entries.iter().enumerate().collect::<Vec<_>>();
+        ordered.sort_by(|(_, left), (_, right)| left.path.cmp(&right.path));
+        Self(ordered)
+    }
+
+    /// Exactly the entries whose path starts with `prefix`, in report order.
+    fn get(&self, prefix: &str) -> Vec<&'a TranslationCoverageEntry> {
+        let start = self
+            .0
+            .partition_point(|(_, entry)| entry.path.as_str() < prefix);
+        let mut found = self.0[start..]
+            .iter()
+            .take_while(|(_, entry)| entry.path.starts_with(prefix))
+            .copied()
+            .collect::<Vec<_>>();
+        found.sort_by_key(|(index, _)| *index);
+        found.into_iter().map(|(_, entry)| entry).collect()
+    }
+}
+
 fn note_navigation_rows(context: &SelectedTranslationContext, filter: Option<&str>) -> Vec<Value> {
     let rows = main_field_rows(
         &context.source_deck,
@@ -4069,16 +4339,11 @@ fn note_navigation_rows(context: &SelectedTranslationContext, filter: Option<&st
             rows_by_note
         },
     );
+    let entries_by_path_prefix = EntriesByPathPrefix::new(&context.report.entries);
     let mut notes = Vec::new();
     for (index, (note_id, note)) in context.source_deck.notes.iter().enumerate() {
         let field_rows = rows_by_note.get(note_id).cloned().unwrap_or_default();
-        let note_entries = context
-            .report
-            .entries
-            .iter()
-            .filter(|entry| entry.path.starts_with(&format!("notes.{note_id}.")))
-            .cloned()
-            .collect::<Vec<_>>();
+        let note_entries = entries_by_path_prefix.get(&format!("notes.{note_id}."));
         if !note_matches_filter(&field_rows, &note_entries, filter) {
             continue;
         }
@@ -4168,7 +4433,7 @@ fn note_pivot_notes_json(
     source_deck: &CanonicalDeck,
     target_deck: &CanonicalDeck,
     context: &SelectedTranslationContext,
-    _entries_by_path: &BTreeMap<&str, &TranslationCoverageEntry>,
+    rendered: &RenderedDecks,
     source_counts: &BTreeMap<String, usize>,
     filter: Option<&str>,
     selected_note: Option<&str>,
@@ -4187,19 +4452,14 @@ fn note_pivot_notes_json(
             rows_by_note
         },
     );
+    let entries_by_path_prefix = EntriesByPathPrefix::new(&context.report.entries);
     let mut notes = Vec::new();
     for (index, (note_id, note)) in source_deck.notes.iter().enumerate() {
         if selected_note.is_some_and(|selected| selected != note_id.as_str()) {
             continue;
         }
         let field_rows = rows_by_note.get(note_id).cloned().unwrap_or_default();
-        let note_entries = context
-            .report
-            .entries
-            .iter()
-            .filter(|entry| entry.path.starts_with(&format!("notes.{note_id}.")))
-            .cloned()
-            .collect::<Vec<_>>();
+        let note_entries = entries_by_path_prefix.get(&format!("notes.{note_id}."));
         if !note_matches_filter(&field_rows, &note_entries, filter) {
             continue;
         }
@@ -4234,12 +4494,12 @@ fn note_pivot_notes_json(
                 })
             })
             .collect::<Vec<_>>();
-        let source_preview = render_note_cards(source_deck, note, note_type);
+        let source_preview = render_note_cards(rendered.source(), note, note_type);
         let target_note_type = target_deck
             .note_types
             .get(&target_note.note_type_id)
             .unwrap_or(note_type);
-        let target_preview = render_note_cards(target_deck, target_note, target_note_type);
+        let target_preview = render_note_cards(rendered.target(), target_note, target_note_type);
         let title = note_title(Some(note), Some(note_type));
         notes.push(json!({
             "index": index,
@@ -4281,7 +4541,7 @@ fn note_context_prefix(path: &str) -> Option<String> {
 
 fn note_matches_filter(
     rows: &[MainFieldRow],
-    entries: &[TranslationCoverageEntry],
+    entries: &[&TranslationCoverageEntry],
     filter: Option<&str>,
 ) -> bool {
     match filter.unwrap_or("all") {
@@ -4302,7 +4562,7 @@ fn note_matches_filter(
     }
 }
 
-fn note_status(rows: &[MainFieldRow], entries: &[TranslationCoverageEntry]) -> &'static str {
+fn note_status(rows: &[MainFieldRow], entries: &[&TranslationCoverageEntry]) -> &'static str {
     if rows.iter().any(|row| {
         !row.structural && row.category == TranslationCoverageCategory::UntranslatedFallback
     }) {
@@ -4347,10 +4607,14 @@ fn is_stale_category(category: TranslationCoverageCategory) -> bool {
     )
 }
 
-fn render_note_cards(deck: &CanonicalDeck, note: &Note, note_type: &NoteType) -> Value {
-    let rendered_deck = match deck.render_variables() {
+fn render_note_cards(
+    rendered_deck: &Result<CanonicalDeck, String>,
+    note: &Note,
+    note_type: &NoteType,
+) -> Value {
+    let rendered_deck = match rendered_deck {
         Ok(rendered) => rendered,
-        Err(error) => return json!({ "error": error.to_string(), "cards": [] }),
+        Err(error) => return json!({ "error": error, "cards": [] }),
     };
     let rendered_note = rendered_deck.notes.get(&note.id).unwrap_or(note);
     let rendered_note_type = rendered_deck
@@ -5203,7 +5467,7 @@ fn content_diagnostics(report: &ContentValidationReport) -> Vec<DomainDiagnostic
 fn validate_complete_workbench_result(
     modified_base: &CanonicalDeck,
     overlays: &BTreeMap<PathBuf, (String, OverlaySourceDocument, Overlay, bool)>,
-    contexts: &[SelectedTranslationContext],
+    contexts: &[Arc<SelectedTranslationContext>],
 ) -> WorkbenchCoreResult<Vec<DomainDiagnostic>> {
     canonical_yaml::to_string(modified_base).map_err(|error| error.to_string())?;
     if !modified_base.media.is_empty() {
@@ -5652,59 +5916,22 @@ fn targets_json(manifest: &FederatedDeckManifest) -> Value {
     Value::Object(targets)
 }
 
-fn file_fingerprints(
-    manifest_path: &Path,
-    root: &Path,
-    _manifest: &FederatedDeckManifest,
-) -> WorkbenchCoreResult<Vec<Value>> {
-    let registry = ManifestRegistry::load(manifest_path, &[], &[])?;
-    let mut entries = Vec::new();
-    for loaded in registry.manifests() {
-        entries.push(file_fingerprint(
-            root,
-            &loaded.path,
-            loaded
-                .identity
-                .as_ref()
-                .map(|identity| identity.id.as_str()),
-            &loaded.root,
-            loaded.discovery.ownership_name(),
-        )?);
-    }
-    for source in registry.registered_sources()? {
-        entries.push(file_fingerprint(
-            root,
-            &source.path,
-            source.package.as_ref().map(|identity| identity.id.as_str()),
-            &source.package_root,
-            source.registry_source.ownership_name(),
-        )?);
-    }
+fn file_fingerprints(root: &Path, sources: &[TrackedSource]) -> WorkbenchCoreResult<Vec<Value>> {
+    let mut entries = sources
+        .iter()
+        .map(|source| {
+            file_fingerprint(
+                root,
+                &source.path,
+                source.package.as_deref(),
+                &source.package_root,
+                source.source_kind,
+            )
+        })
+        .collect::<WorkbenchCoreResult<Vec<_>>>()?;
     entries.sort_by(|left, right| left["path"].as_str().cmp(&right["path"].as_str()));
     entries.dedup_by(|left, right| left["path"] == right["path"]);
     Ok(entries)
-}
-
-fn authorized_manifest_source_files(
-    manifest_path: &Path,
-    _root: &Path,
-    _manifest: &FederatedDeckManifest,
-) -> WorkbenchCoreResult<Vec<PathBuf>> {
-    let registry = ManifestRegistry::load(manifest_path, &[], &[])?;
-    let mut files = registry
-        .manifests()
-        .iter()
-        .map(|loaded| loaded.path.clone())
-        .collect::<Vec<_>>();
-    files.extend(
-        registry
-            .registered_sources()?
-            .into_iter()
-            .map(|source| source.path),
-    );
-    files.sort();
-    files.dedup();
-    Ok(files)
 }
 
 fn file_fingerprint(
@@ -5755,6 +5982,58 @@ fn open_browser(url: &str) {
     };
 
     let _ = command.spawn();
+}
+
+#[cfg(test)]
+mod entries_by_path_prefix_tests {
+    use super::*;
+
+    #[test]
+    fn entries_found_by_note_prefix_equal_a_scan_of_all_entries() {
+        let entry = |path: &str, source: usize| TranslationCoverageEntry {
+            path: path.to_owned(),
+            source: source.to_string(),
+            category: TranslationCoverageCategory::UntranslatedFallback,
+            translated: None,
+            old_source: None,
+            context: None,
+        };
+        // Dotted IDs nest (`note.a` also matches entries of `note.a.b`), and `-`
+        // sorts before `.`, so neighbours in path order are not simply grouped.
+        let ids = [
+            "note.a",
+            "note.a.b",
+            "note.a-b",
+            "note.a.b.c",
+            "note.ab",
+            "note.z",
+        ];
+        let mut entries = vec![entry("deck.name", 0), entry("notes.note.a", 1)];
+        for (round, suffix) in ["fields.z", "tags", "fields.a.message.x", "fields.z"]
+            .iter()
+            .enumerate()
+        {
+            for (index, id) in ids.iter().rev().enumerate() {
+                entries.push(entry(&format!("notes.{id}.{suffix}"), round * 10 + index));
+            }
+        }
+        entries.push(entry("note_types.note-type.a.name", 99));
+
+        let ordered = EntriesByPathPrefix::new(&entries);
+        for id in ids
+            .iter()
+            .chain(&["note", "note.missing", "note.a.b.c.d", ""])
+        {
+            let prefix = format!("notes.{id}.");
+            let scanned = entries
+                .iter()
+                .filter(|entry| entry.path.starts_with(&prefix))
+                .collect::<Vec<_>>();
+            assert_eq!(ordered.get(&prefix), scanned, "{prefix}");
+        }
+        assert_eq!(ordered.get("notes.note.a.").len(), 12);
+        assert_eq!(ordered.get("notes.note.a.b.").len(), 8);
+    }
 }
 
 #[cfg(test)]
@@ -5914,9 +6193,8 @@ tombstones: []
         fs::write(&table, "stable_id,front,tags\nnote.one,Hallo,geo\n").unwrap();
 
         let manifest = read_manifest(&manifest_path).unwrap();
-        let metadata =
-            WorkspaceMetadata::load(&manifest_path, manifest.clone(), &[], false).unwrap();
-        let before = metadata.tracked_file_signatures(&manifest).unwrap();
+        let metadata = WorkspaceMetadata::load(&manifest_path, manifest, &[], false).unwrap();
+        let before = metadata.load_inputs().unwrap().file_signatures;
         let descriptor = workspace.path().join("sources/descriptor.yaml");
         assert!(before.contains_key(&descriptor));
         assert!(before.contains_key(&table));
@@ -5925,12 +6203,12 @@ tombstones: []
             .unwrap()
             .replace("delimiter: '|'", "delimiter: ','");
         fs::write(&descriptor, descriptor_bytes).unwrap();
-        let descriptor_changed = metadata.tracked_file_signatures(&manifest).unwrap();
+        let descriptor_changed = metadata.load_inputs().unwrap().file_signatures;
         assert_ne!(before[&descriptor], descriptor_changed[&descriptor]);
         assert_eq!(before[&table], descriptor_changed[&table]);
 
         fs::write(&table, "stable_id,front,tags\nnote.one,Servu,geo\n").unwrap();
-        let after = metadata.tracked_file_signatures(&manifest).unwrap();
+        let after = metadata.load_inputs().unwrap().file_signatures;
         assert_ne!(descriptor_changed[&table], after[&table]);
     }
 
@@ -5970,5 +6248,107 @@ tombstones: []
             source_outputs,
             b"external new-language source\n",
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    thread_local! {
+        /// How often this thread rendered a whole deck for card previews.
+        pub(super) static DECK_RENDERS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    const DECK: &str = "deck:\n  id: deck.previews\n  name: Previews\n  description: ''\n  adapter_ids: {}\n  variables:\n    greeting: Hello\nnote_types:\n  note-type.basic:\n    name: Basic\n    field_order:\n      - field.front\n    fields:\n      field.front:\n        name: Front\n    card_template_order:\n      - template.front\n    card_templates:\n      template.front:\n        name: Front\n        question_format: '${greeting} {{Front}}'\n        answer_format: '{{FrontSide}}!'\n        adapter_ids: {}\n    styling: ''\n    adapter_ids: {}\nnotes:\n  note.a:\n    note_type_id: note-type.basic\n    fields:\n      field.front: Shared\n    tags: []\n    adapter_ids: {}\n  note.a.b:\n    note_type_id: note-type.basic\n    fields:\n      field.front: Shared\n    tags: []\n    adapter_ids: {}\n  note.c:\n    note_type_id: note-type.basic\n    fields:\n      field.front: Other\n    tags: []\n    adapter_ids: {}\nmedia: {}\ntombstones: []\n";
+
+    fn preview_workspace(deck: &str) -> (tempfile::TempDir, WorkspaceMetadata) {
+        let workspace = tempfile::tempdir().unwrap();
+        let manifest_path = workspace.path().join("brainbrew.yaml");
+        fs::write(&manifest_path, "base: deck.yaml\noverlays:\n  overlay.translation.da:\n    file: da.yaml\n    kind: translation\ntargets:\n  da-standard:\n    overlays:\n      - overlay.translation.da\nlanguages:\n  da:\n    display_name: Danish\n    translation_overlays:\n      base: overlay.translation.da\n    primary_target: standard\n    targets:\n      standard: da-standard\n").unwrap();
+        fs::write(workspace.path().join("deck.yaml"), deck).unwrap();
+        fs::write(
+            workspace.path().join("da.yaml"),
+            "id: overlay.translation.da\nkind: translation\ntranslations:\n  direct:\n    Shared: Delt\n",
+        )
+        .unwrap();
+        let manifest = read_manifest(&manifest_path).unwrap();
+        let metadata = WorkspaceMetadata::load(&manifest_path, manifest, &[], false).unwrap();
+        (workspace, metadata)
+    }
+
+    fn comparison_pane(metadata: &WorkspaceMetadata) -> Value {
+        metadata
+            .comparison_pane_json(&ComparisonPaneQuery {
+                source: Some("Shared".to_owned()),
+                ..ComparisonPaneQuery::default()
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn comparison_pane_renders_each_deck_once_for_all_previews() {
+        let (_workspace, metadata) = preview_workspace(DECK);
+        DECK_RENDERS.set(0);
+        let pane = comparison_pane(&metadata);
+        assert_eq!(DECK_RENDERS.get(), 2, "one source and one target deck");
+
+        let question = |preview: &Value| preview["cards"][0]["question_html"].clone();
+        let html = |text: &str| {
+            json!(format!(
+                "Hello <span data-preview-field-id=\"field.front\">{text}</span>"
+            ))
+        };
+        let notes = pane["note_pivot"]["notes"].as_array().unwrap();
+        for (note, (source, target)) in
+            notes
+                .iter()
+                .zip([("Shared", "Delt"), ("Shared", "Delt"), ("Other", "Other")])
+        {
+            assert_eq!(question(&note["source_preview"]), html(source));
+            assert_eq!(question(&note["target_preview"]), html(target));
+        }
+        assert_eq!(notes.len(), 3);
+        let occurrences = pane["source_string_pivot"]["occurrences"]
+            .as_array()
+            .unwrap();
+        assert_eq!(occurrences.len(), 2);
+        assert_eq!(question(&occurrences[1]["target_preview"]), html("Delt"));
+        let card = &pane["card_pivot"]["selected_card"];
+        assert_eq!(question(&card["target_preview"]), html("Delt"));
+    }
+
+    #[test]
+    fn every_preview_reports_a_deck_that_cannot_be_rendered() {
+        let (_workspace, metadata) =
+            preview_workspace(&DECK.replace("name: Previews", "name: ${missing}"));
+        let pane = comparison_pane(&metadata);
+        let error = metadata
+            .selected_translation_context(&metadata.current_manifest().unwrap(), None, None, None)
+            .unwrap()
+            .source_deck
+            .render_variables()
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("missing"), "{error}");
+        let expected = json!({"error": error, "cards": []});
+        let previews = pane["note_pivot"]["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .chain(
+                pane["source_string_pivot"]["occurrences"]
+                    .as_array()
+                    .unwrap(),
+            )
+            .chain([&pane["card_pivot"]["selected_card"]])
+            .collect::<Vec<_>>();
+        assert_eq!(previews.len(), 6);
+        for item in previews {
+            assert_eq!(item["source_preview"], expected);
+            assert_eq!(item["target_preview"], expected);
+        }
     }
 }

@@ -4,9 +4,12 @@ use std::path::{Path, PathBuf};
 
 use brain_brew_core::StableId;
 use brain_brew_formats::media;
-use brain_brew_formats::source_document::{ImageConversionReport, SourceDocumentEmission};
+use brain_brew_formats::source_document::{
+    ImageConversionReport, MediaHashEdit, SourceDocumentEmission,
+};
 
 use crate::commands::lock::validated_nar_hash;
+use crate::concurrency::map_in_order;
 use crate::help;
 use crate::io::{
     canonical_document_from_package, format_source_at, manifest_root, overlay_document_from_package,
@@ -111,6 +114,16 @@ fn run_hash(args: &[String]) -> Result<(), String> {
     for (document_path, changes) in updates {
         let source = plan_source(&plans, &document_path)?;
         let loaded = registry_manifest_for_source(&registry, source)?;
+        let edits = changes
+            .into_iter()
+            .map(|(declaration, sha256)| {
+                Ok(MediaHashEdit {
+                    media_id: StableId::new(&declaration.id).map_err(|error| error.to_string())?,
+                    expected_path: declaration.path,
+                    sha256,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
         match source.kind {
             PlanSourceKind::Base => {
                 let mut document = canonical_document_from_package(
@@ -118,15 +131,9 @@ fn run_hash(args: &[String]) -> Result<(), String> {
                     &loaded.root,
                     &loaded.include_roots,
                 )?;
-                for (declaration, hash) in changes {
-                    document
-                        .set_media_hash(
-                            &StableId::new(&declaration.id).map_err(|error| error.to_string())?,
-                            &declaration.path,
-                            &hash,
-                        )
-                        .map_err(|error| error.to_string())?;
-                }
+                document
+                    .set_media_hashes(&edits)
+                    .map_err(|error| error.to_string())?;
                 collect_emission(
                     document.emit().map_err(|error| error.to_string())?,
                     &mut replacements,
@@ -138,15 +145,9 @@ fn run_hash(args: &[String]) -> Result<(), String> {
                     &loaded.root,
                     &loaded.include_roots,
                 )?;
-                for (declaration, hash) in changes {
-                    document
-                        .set_media_hash(
-                            &StableId::new(&declaration.id).map_err(|error| error.to_string())?,
-                            &declaration.path,
-                            &hash,
-                        )
-                        .map_err(|error| error.to_string())?;
-                }
+                document
+                    .set_media_hashes(&edits)
+                    .map_err(|error| error.to_string())?;
                 collect_emission(
                     document.emit().map_err(|error| error.to_string())?,
                     &mut replacements,
@@ -369,10 +370,24 @@ fn selected_plans(
     } else {
         vec![target.expect("parser requires target").to_owned()]
     };
-    references
-        .iter()
-        .map(|target| registry.plan(target))
-        .collect()
+    // Collected in target order, so the first reported error is unchanged.
+    map_in_order(&references, |target| {
+        registry.plan(target).map(release_deck_content)
+    })
+    .into_iter()
+    .collect()
+}
+
+/// Drop the note content of a plan. Media commands only read its sources and
+/// media declarations, and with `--all-targets` they hold every plan at once.
+fn release_deck_content(mut plan: TargetPlan) -> TargetPlan {
+    plan.base.notes.clear();
+    plan.base_note_authoring_provenance = Default::default();
+    for (_, overlay) in &mut plan.overlays {
+        overlay.translations = None;
+        overlay.note_changes.clear();
+    }
+    plan
 }
 
 fn mutable_candidate_sources(plans: &[TargetPlan]) -> BTreeMap<PathBuf, SourceProvenance> {

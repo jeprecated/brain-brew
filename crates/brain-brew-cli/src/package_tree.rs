@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -14,6 +15,17 @@ use brain_brew_formats::safe_relative_path::SafeRelativePath;
 use tar::{Archive, EntryType};
 
 use crate::fetch_policy::{FetchPolicy, budget_error, check_total_deadline};
+
+/// Whether a copied tree outlives the command that writes it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Durability {
+    /// Temporary staging: removed with its `TempDir` and never renamed or
+    /// linked anywhere, so there is nothing to preserve across a power loss.
+    Staging,
+    /// A cache publication candidate: every file is synced before the tree is
+    /// renamed into place, because a torn entry would fail later commands.
+    Published,
+}
 
 pub(crate) fn copy_filtered(source: &Path, destination: &Path) -> Result<(), String> {
     let (canonical_source, source_metadata) = establish_root(source, "source package tree")?;
@@ -24,6 +36,7 @@ pub(crate) fn copy_filtered(source: &Path, destination: &Path) -> Result<(), Str
         &source_metadata,
         destination,
         true,
+        Durability::Staging,
     ) {
         let _ = fs::remove_dir_all(destination);
         return Err(error);
@@ -41,6 +54,7 @@ pub(crate) fn copy_complete(source: &Path, destination: &Path) -> Result<(), Str
         &source_metadata,
         destination,
         false,
+        Durability::Published,
     ) {
         let _ = fs::remove_dir_all(destination);
         return Err(error);
@@ -300,9 +314,6 @@ fn extract_preflighted_archive(
                     policy.max_regular_file_bytes,
                 ));
             }
-            output
-                .sync_all()
-                .map_err(|error| format!("failed to sync {}: {error}", target.display()))?;
             normalize_file_permissions(&target, entry.header().mode().unwrap_or(0) & 0o111 != 0)?;
         }
     }
@@ -366,7 +377,12 @@ fn reject_target_collision(
             ));
         }
     }
-    if entry_type == EntryType::Regular && targets.keys().any(|target| target.starts_with(relative))
+    // Paths order by component, so any descendants directly follow `relative`.
+    let next_target = targets
+        .range::<Path, _>((Bound::Excluded(relative), Bound::Unbounded))
+        .next();
+    if entry_type == EntryType::Regular
+        && next_target.is_some_and(|(target, _)| target.starts_with(relative))
     {
         return Err(format!(
             "archive package tree policy rejected file target {:?} colliding with a child target in entry {index}",
@@ -586,6 +602,7 @@ fn copy_directory(
     expected: &fs::Metadata,
     destination: &Path,
     filtered: bool,
+    durability: Durability,
 ) -> Result<(), String> {
     authorize_existing_directory(source, canonical_root, expected, "source package tree")?;
     let mut entries = fs::read_dir(source)
@@ -613,6 +630,7 @@ fn copy_directory(
                 &metadata,
                 &destination_path,
                 filtered,
+                durability,
             )?;
         } else if kind == "regular file" {
             reject_hard_link(&source_path, &metadata, "source package tree")?;
@@ -622,7 +640,7 @@ fn copy_directory(
                 &metadata,
                 "source package tree",
             )?;
-            copy_regular_file(&source_path, &destination_path, &metadata)?;
+            copy_regular_file(&source_path, &destination_path, &metadata, durability)?;
         } else {
             return Err(format!(
                 "source package tree policy rejected {} ({kind})",
@@ -637,6 +655,7 @@ fn copy_regular_file(
     source: &Path,
     destination: &Path,
     before: &fs::Metadata,
+    durability: Durability,
 ) -> Result<(), String> {
     let mut input =
         open_file_no_follow(source).map_err(|error| format!("{}: {error}", source.display()))?;
@@ -658,10 +677,36 @@ fn copy_regular_file(
             destination.display()
         )
     })?;
-    output
-        .sync_all()
-        .map_err(|error| format!("{}: {error}", destination.display()))?;
+    if durability == Durability::Published {
+        sync_file(&output, destination)?;
+    }
     normalize_file_permissions(destination, executable(before))
+}
+
+fn sync_file(file: &File, path: &Path) -> Result<(), String> {
+    #[cfg(test)]
+    sync_log::record(path);
+    file.sync_all()
+        .map_err(|error| format!("{}: {error}", path.display()))
+}
+
+/// Records which files this test thread synced, so tests can pin durability.
+#[cfg(test)]
+pub(crate) mod sync_log {
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
+    thread_local! {
+        static SYNCED: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn record(path: &Path) {
+        SYNCED.with_borrow_mut(|synced| synced.push(path.to_path_buf()));
+    }
+
+    pub(crate) fn take() -> Vec<PathBuf> {
+        SYNCED.take()
+    }
 }
 
 fn open_file_no_follow(path: &Path) -> io::Result<File> {
@@ -821,6 +866,73 @@ mod tests {
     use tar::{Builder, Header};
 
     #[test]
+    fn target_collisions_are_reported_in_either_order_with_exact_text() {
+        use EntryType::{Directory, Regular};
+        let check = |earlier: &[(&str, EntryType)], relative: &str, kind| {
+            let targets = earlier
+                .iter()
+                .map(|(path, kind)| (PathBuf::from(path), *kind))
+                .collect();
+            reject_target_collision(&targets, Path::new(relative), kind, 7)
+        };
+        let policy = "archive package tree policy rejected";
+        for kind in [Regular, Directory] {
+            assert_eq!(
+                check(&[("a/b", Regular)], "a/b", kind),
+                Err(format!(
+                    "{policy} duplicate normalized target \"a/b\" in entry 7"
+                ))
+            );
+            assert_eq!(
+                check(&[("a", Regular)], "a/b/c", kind),
+                Err(format!(
+                    "{policy} target \"a/b/c\" below file \"a\" in entry 7"
+                ))
+            );
+            // Bytewise, `a-b` and `a.b` sort between `a` and `a/b`.
+            assert_eq!(
+                check(
+                    &[("a-b", Regular), ("a.b", Regular), ("a/b", kind)],
+                    "a",
+                    Regular
+                ),
+                Err(format!(
+                    "{policy} file target \"a\" colliding with a child target in entry 7"
+                ))
+            );
+        }
+        assert_eq!(check(&[("a/b", Regular)], "a", Directory), Ok(()));
+        assert_eq!(check(&[("a", Directory)], "a/b", Regular), Ok(()));
+        let siblings = [("a-b", Regular), ("a.b", Regular), ("ab/c", Regular)];
+        assert_eq!(check(&siblings, "a", Regular), Ok(()));
+    }
+
+    #[test]
+    fn file_target_collision_matches_a_scan_of_every_earlier_target() {
+        let names = ["a", "a-b", "a.b", "a b", "ab", "b", "A", "\u{e9}"];
+        let mut paths = names.map(PathBuf::from).to_vec();
+        for parent in names {
+            paths.extend(names.map(|child| Path::new(parent).join(child)));
+        }
+        paths.push(PathBuf::from("a/b/c"));
+        paths.push(PathBuf::from("a-b/a/b"));
+        // Every pair of earlier targets, checked against every later file.
+        for first in &paths {
+            for second in &paths {
+                let targets = BTreeMap::from([
+                    (first.clone(), EntryType::Directory),
+                    (second.clone(), EntryType::Directory),
+                ]);
+                for relative in &paths {
+                    let scanned = targets.keys().any(|target| target.starts_with(relative));
+                    let result = reject_target_collision(&targets, relative, EntryType::Regular, 1);
+                    assert_eq!(result.is_err(), scanned, "{targets:?} then {relative:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn archive_preflight_enforces_entry_file_total_and_path_budgets() {
         assert_budget(
             &[("one", b"12345".as_slice()), ("two", b"x".as_slice())],
@@ -870,6 +982,33 @@ mod tests {
             },
             "total_timeout",
         );
+    }
+
+    #[test]
+    fn filtered_staging_copy_is_not_synced_but_complete_copy_syncs_every_file() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("package");
+        fs::create_dir_all(source.join("notes/deep")).unwrap();
+        for (path, text) in [
+            ("deck.yaml", "deck"),
+            ("notes/a", "a"),
+            ("notes/deep/b", ""),
+        ] {
+            fs::write(source.join(path), text).unwrap();
+        }
+        sync_log::take();
+
+        let staged = root.path().join("staged");
+        copy_filtered(&source, &staged).unwrap();
+        assert_eq!(sync_log::take(), Vec::<PathBuf>::new());
+
+        let published = root.path().join("published");
+        copy_complete(&staged, &published).unwrap();
+        assert_eq!(
+            sync_log::take(),
+            ["deck.yaml", "notes/a", "notes/deep/b"].map(|path| published.join(path))
+        );
+        assert_eq!(fs::read(published.join("notes/a")).unwrap(), b"a");
     }
 
     fn assert_budget(entries: &[(&str, &[u8])], policy: FetchPolicy, expected: &str) {

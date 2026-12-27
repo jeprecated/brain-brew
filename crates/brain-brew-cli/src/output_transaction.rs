@@ -7,6 +7,8 @@
 
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
+#[cfg(unix)]
+use std::io::Read as _;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -15,6 +17,7 @@ use brain_brew_formats::safe_relative_path::SafeRelativePath;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::concurrency::try_for_each_in_order;
 use crate::workspace_mutation::nearest_existing_ancestor;
 
 #[derive(Debug)]
@@ -123,7 +126,8 @@ fn publish_in_existing_parent(
     let stage = parent.join(&stage_name);
     let backup = parent.join(&backup_name);
     fs::create_dir(&stage).map_err(|error| format!("{}: {error}", stage.display()))?;
-    let stage_result = stage_artifacts(&stage, artifacts);
+    let previous = original_fingerprint.is_some().then_some(target.as_path());
+    let stage_result = stage_artifacts(&stage, artifacts, previous);
     if let Err(error) = stage_result {
         let _ = fs::remove_dir_all(&stage);
         return Err(error);
@@ -197,34 +201,178 @@ fn publish_in_existing_parent(
     remove_journal(&journal_path)
 }
 
-fn stage_artifacts(stage: &Path, artifacts: Vec<OutputArtifact>) -> Result<(), String> {
+/// Files written and synced at the same time while staging.
+///
+/// Almost all staging time is spent waiting for the disk, so this does not
+/// follow the CPU count: concurrent syncs share the filesystem's journal
+/// commits and the device's queue even on one core. It is also the most staged
+/// files ever open at once, far below the usual limits (256 on macOS).
+const STAGE_WORKERS: usize = 32;
+
+struct StagedFile {
+    raw: String,
+    destination: PathBuf,
+    file: File,
+    /// Bytes still to be written; `None` for a file reused from the old output.
+    unwritten: Option<Vec<u8>>,
+}
+
+/// Write and sync every artifact below `stage`, then sync its directories.
+///
+/// Paths are validated and files created one at a time in artifact order; only
+/// writing and syncing the created files is concurrent. Files that `previous`,
+/// the output about to be replaced, already holds unchanged are hard-linked
+/// instead of rewritten, and synced like any other. All links are made before
+/// the first sync, because then a single filesystem journal commit covers them.
+fn stage_artifacts(
+    stage: &Path,
+    artifacts: Vec<OutputArtifact>,
+    previous: Option<&Path>,
+) -> Result<(), String> {
+    let linked = previous.map_or_else(BTreeSet::new, |previous| {
+        artifacts
+            .iter()
+            .filter_map(|artifact| {
+                let safe = SafeRelativePath::new(artifact.path.to_str()?).ok()?;
+                link_unchanged(previous, &safe, stage, &artifact.bytes)
+                    .then(|| safe.as_str().to_owned())
+            })
+            .collect()
+    });
     let mut seen = BTreeSet::new();
-    for artifact in artifacts {
-        let raw = artifact.path.to_str().ok_or_else(|| {
-            format!(
-                "generated artifact path {:?} is not valid UTF-8",
-                artifact.path
-            )
-        })?;
-        let safe = SafeRelativePath::new(raw)
-            .map_err(|error| format!("invalid generated artifact path {raw:?}: {error}"))?;
-        if !seen.insert(safe.as_str().to_owned()) {
-            return Err(format!("duplicate generated artifact path {raw:?}"));
-        }
-        let destination = stage.join(safe.as_path());
-        if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
-        }
-        let mut file = OpenOptions::new()
+    let created = artifacts
+        .into_iter()
+        .map(|artifact| create_staged_file(stage, artifact, &linked, &mut seen));
+    try_for_each_in_order(STAGE_WORKERS, created, write_staged_file)?;
+    sync_tree(stage)
+}
+
+fn create_staged_file(
+    stage: &Path,
+    artifact: OutputArtifact,
+    linked: &BTreeSet<String>,
+    seen: &mut BTreeSet<String>,
+) -> Result<StagedFile, String> {
+    let raw = artifact.path.to_str().ok_or_else(|| {
+        format!(
+            "generated artifact path {:?} is not valid UTF-8",
+            artifact.path
+        )
+    })?;
+    let safe = SafeRelativePath::new(raw)
+        .map_err(|error| format!("invalid generated artifact path {raw:?}: {error}"))?;
+    if !seen.insert(safe.as_str().to_owned()) {
+        return Err(format!("duplicate generated artifact path {raw:?}"));
+    }
+    let destination = stage.join(safe.as_path());
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
+    }
+    let reused = linked.contains(safe.as_str());
+    let file = if reused {
+        File::open(&destination)
+    } else {
+        OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&destination)
-            .map_err(|error| format!("{}: {error}", destination.display()))?;
-        file.write_all(&artifact.bytes)
-            .and_then(|()| file.sync_all())
-            .map_err(|error| format!("{}: {error}", destination.display()))?;
     }
-    sync_tree(stage)
+    .map_err(|error| format!("{}: {error}", destination.display()))?;
+    Ok(StagedFile {
+        raw: raw.to_owned(),
+        destination,
+        file,
+        unwritten: (!reused).then_some(artifact.bytes),
+    })
+}
+
+/// Hard-link `path` from the previous output into `stage` if that file is
+/// indistinguishable from a freshly written one, and return whether it was.
+///
+/// Until the backup is deleted, both trees share the linked file. That is safe
+/// because publication, rollback, and recovery only ever rename and unlink:
+/// nothing opens a published or staged file for writing after creating it.
+/// Every doubt and every error means no link, so that the caller writes a new
+/// file and reports whatever is really wrong.
+#[cfg(unix)]
+fn link_unchanged(previous: &Path, path: &SafeRelativePath, stage: &Path, bytes: &[u8]) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let link = || {
+        // The new stage directory shows the owner and permissions, including
+        // any umask or default ACL, that a file created in it receives.
+        let fresh = fs::symlink_metadata(stage).ok()?;
+        let replaceable = |metadata: &fs::Metadata, links: u64| {
+            metadata.is_file()
+                && metadata.nlink() == links
+                && metadata.len() == bytes.len() as u64
+                && metadata.mode() & 0o7777 == fresh.mode() & 0o666
+                && metadata.uid() == fresh.uid()
+                && metadata.gid() == fresh.gid()
+        };
+
+        let mut source = previous.to_path_buf();
+        let mut components = path.as_path().components().peekable();
+        while let Some(component) = components.next() {
+            source.push(component);
+            let metadata = fs::symlink_metadata(&source).ok()?;
+            let usable = if components.peek().is_some() {
+                metadata.is_dir()
+            } else {
+                replaceable(&metadata, 1)
+            };
+            if !usable {
+                return None;
+            }
+        }
+        let destination = stage.join(path.as_path());
+        fs::create_dir_all(destination.parent()?).ok()?;
+        injected_failure("stage-link").ok()?;
+        fs::hard_link(&source, &destination).ok()?;
+
+        // Decide on the file that will be published, not on where it came from.
+        let verified = File::open(&destination).is_ok_and(|file| {
+            file.metadata()
+                .is_ok_and(|metadata| replaceable(&metadata, 2))
+                && holds_exactly(file, bytes)
+        });
+        if !verified {
+            let _ = fs::remove_file(&destination);
+        }
+        Some(verified)
+    };
+    link().unwrap_or(false)
+}
+
+/// The standard library exposes no stable link count here, so always copy.
+#[cfg(not(unix))]
+fn link_unchanged(
+    _previous: &Path,
+    _path: &SafeRelativePath,
+    _stage: &Path,
+    _bytes: &[u8],
+) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn holds_exactly(mut file: File, expected: &[u8]) -> bool {
+    let mut actual = Vec::with_capacity(expected.len() + 1);
+    file.read_to_end(&mut actual).is_ok() && actual == expected
+}
+
+fn write_staged_file(mut staged: StagedFile) -> Result<(), String> {
+    if let Some(bytes) = &staged.unwritten {
+        staged
+            .file
+            .write_all(bytes)
+            .map_err(|error| format!("{}: {error}", staged.destination.display()))?;
+    }
+    injected_failure(&format!("stage-sync:{}", staged.raw))?;
+    staged
+        .file
+        .sync_all()
+        .map_err(|error| format!("{}: {error}", staged.destination.display()))
 }
 
 fn recover_output_journal(parent: &Path, journal_path: &Path) -> Result<(), String> {
@@ -396,7 +544,6 @@ fn remove_empty_parents(paths: &[PathBuf]) {
 }
 
 fn sync_tree(path: &Path) -> Result<(), String> {
-    let mut directories = vec![path.to_path_buf()];
     for entry in fs::read_dir(path).map_err(|error| format!("{}: {error}", path.display()))? {
         let entry = entry.map_err(|error| format!("{}: {error}", path.display()))?;
         if entry
@@ -405,13 +552,9 @@ fn sync_tree(path: &Path) -> Result<(), String> {
             .is_dir()
         {
             sync_tree(&entry.path())?;
-            directories.push(entry.path());
         }
     }
-    for directory in directories.into_iter().rev() {
-        sync_directory(&directory)?;
-    }
-    Ok(())
+    sync_directory(path)
 }
 
 fn sync_directory(path: &Path) -> Result<(), String> {

@@ -540,3 +540,70 @@ notes:
 media: {}
 tombstones: []
 "#;
+
+#[test]
+fn listing_reports_targets_before_the_first_failing_one_and_then_its_error() {
+    let root = tempfile::tempdir().unwrap();
+    let manifest = write_package(
+        root.path(),
+        "example.listing",
+        &[],
+        "  a-good:\n    overlays: []\n  b-good:\n    extends: a-good\n    overlays: []\n  c-bad:\n    overlays: [overlay.missing-c]\n  d-good:\n    overlays: []\n  e-bad:\n    overlays: [overlay.missing-e]\n",
+    );
+    let manifest = manifest.to_str().unwrap();
+
+    let text = run(&["targets", "--manifest", manifest]);
+    assert_eq!(text.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&text.stdout), "a-good\nb-good\n");
+    assert!(
+        stderr(&text).contains("overlay.missing-c"),
+        "{}",
+        stderr(&text)
+    );
+    assert!(!stderr(&text).contains("overlay.missing-e"));
+
+    let json = run(&["targets", "--json", "--manifest", manifest]);
+    assert_eq!(json.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(report["error"]["message"], stderr(&text).trim_end());
+}
+
+#[test]
+fn an_overlay_catalog_error_is_reported_before_an_undecodable_base() {
+    let root = tempfile::tempdir().unwrap();
+    let manifest = write_package(
+        root.path(),
+        "example.order",
+        &[],
+        "  one:\n    overlays: []\n",
+    );
+    let source = fs::read_to_string(&manifest).unwrap();
+    fs::write(root.path().join("deck.yaml"), "deck: [broken\n").unwrap();
+    let path = manifest.to_str().unwrap();
+
+    let base_only = run(&["targets", "--manifest", path]);
+    assert_eq!(base_only.status.code(), Some(1));
+    assert!(
+        stderr(&base_only).contains("deck.yaml"),
+        "{}",
+        stderr(&base_only)
+    );
+
+    fs::write(root.path().join("broken.yaml"), "id: [broken\n").unwrap();
+    fs::write(
+        &manifest,
+        source.replace(
+            "overlays: {}\n",
+            "overlays:\n  overlay.broken:\n    file: broken.yaml\n",
+        ),
+    )
+    .unwrap();
+    let both = run(&["targets", "--manifest", path]);
+    assert_eq!(both.status.code(), Some(1));
+    assert!(
+        stderr(&both).contains("overlay catalog \"overlay.broken\""),
+        "{}",
+        stderr(&both)
+    );
+    assert!(!stderr(&both).contains("deck.yaml"), "{}", stderr(&both));
+}

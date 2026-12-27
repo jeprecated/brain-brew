@@ -297,9 +297,6 @@ fn stream_response_to_temp(
         })?;
         check_total_deadline(source, policy, started)?;
     }
-    file.as_file_mut().sync_all().map_err(|error| {
-        format!("package source {source:?}: temporary download sync failed: {error}")
-    })?;
     Ok(DownloadedFile {
         file,
         bytes: total,
@@ -485,6 +482,11 @@ mod tests {
         )
         .expect("cross-host CDN-style redirect is allowed by policy");
         assert_eq!(fs::read(download.path()).unwrap(), b"ok");
+        assert_eq!(
+            crate::package_tree::sync_log::take(),
+            Vec::<PathBuf>::new(),
+            "a temporary download never outlives the command"
+        );
         redirect_handle.join().unwrap();
         target_handle.join().unwrap();
     }

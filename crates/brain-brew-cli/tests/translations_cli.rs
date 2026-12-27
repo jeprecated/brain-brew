@@ -1,6 +1,7 @@
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use brain_brew_formats::{canonical_yaml, manifest};
@@ -527,6 +528,247 @@ targets:
             "completed transaction left a pending journal"
         );
     }
+}
+
+#[test]
+fn all_targets_report_the_first_broken_target_with_its_typed_diagnostics() {
+    let dir = temp_dir("translations-two-broken-targets");
+    write_broken_targets(&dir);
+
+    for (selection, target, message) in [
+        (
+            vec!["--all-targets"],
+            "a-broken",
+            r#"deck.name: expected base value "Wrong A", found "Geography""#,
+        ),
+        (
+            vec!["--target", "b-broken"],
+            "b-broken",
+            r#"deck.name: expected base value "Wrong B", found "Geography""#,
+        ),
+    ] {
+        let manifest = dir.join("brainbrew.yaml");
+        let mut args = vec!["translations", "--manifest", manifest.to_str().unwrap()];
+        args.extend(selection);
+
+        let text = run_vec(&args);
+        assert_eq!(text.status.code(), Some(1));
+        assert_eq!(stdout(&text), "");
+        assert_eq!(stderr(&text), format!("{message}\n"));
+
+        args.push("--json");
+        let json = run_vec(&args);
+        assert_eq!(json.status.code(), Some(1));
+        assert_eq!(stderr(&json), "");
+        let error: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+        let error = &error["error"];
+        assert_eq!(error["command"], "translations");
+        assert_eq!(error["code"], "expected_base_mismatch");
+        assert_eq!(error["context"]["target"], target);
+        assert_eq!(
+            error["context"]["overlay"],
+            format!("overlay.patch.{target}")
+        );
+        assert_eq!(error["diagnostics"].as_array().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn all_targets_report_plan_and_compose_errors_in_target_order() {
+    // The first target composes badly and the second cannot be planned, then
+    // the other way round: whichever target comes first is the one reported.
+    let dir = temp_dir("translations-mixed-broken-targets");
+    write_broken_targets(&dir);
+    let manifest = dir.join("brainbrew.yaml");
+    let args = [
+        "translations",
+        "--manifest",
+        manifest.to_str().unwrap(),
+        "--all-targets",
+    ];
+    let valid = fs::read_to_string(&manifest).unwrap();
+
+    let unplannable = "  UNPLANNABLE:\n    extends: missing\n    overlays: []\n";
+    fs::write(
+        &manifest,
+        format!(
+            "{valid}{}",
+            unplannable.replace("UNPLANNABLE", "z-unplannable")
+        ),
+    )
+    .unwrap();
+    let compose_first = stderr(&run(args));
+    assert!(compose_first.contains("Wrong A"), "{compose_first}");
+    assert!(!compose_first.contains("missing"), "{compose_first}");
+
+    fs::write(
+        &manifest,
+        format!("{valid}{}", unplannable.replace("UNPLANNABLE", "a-aaa")),
+    )
+    .unwrap();
+    let plan_first = stderr(&run(args));
+    assert!(
+        plan_first.contains(r#"manifest target "missing" does not exist"#),
+        "{plan_first}"
+    );
+    assert!(!plan_first.contains("Wrong"), "{plan_first}");
+}
+
+#[test]
+fn context_filters_keep_only_units_of_the_reported_entries() {
+    let dir = temp_dir("translations-context-filter");
+    write_workspace(&dir, "Finland", MULTI_STAR_IGNORE_OVERLAY);
+    let units = |extra: &[&str]| {
+        let manifest = dir.join("brainbrew.yaml");
+        let mut args = vec![
+            "translations",
+            "--manifest",
+            manifest.to_str().unwrap(),
+            "--target",
+            "da-standard",
+            "--json",
+        ];
+        args.extend(extra);
+        let output = run_vec(&args);
+        assert!(output.status.success(), "stderr: {}", stderr(&output));
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let addresses = |rows: &serde_json::Value, status: &str| {
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row[status].clone(),
+                    row["path"].clone(),
+                    row["source"].clone(),
+                    row["context"].clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+
+    for filter in [
+        &[][..],
+        &["--duplicates"],
+        &["--source", "Finland"],
+        &["--status", "ignored"],
+        &["--field", "country"],
+        &["--source", "matches nothing"],
+    ] {
+        let report = units(filter);
+        let context = units(&[filter, &["--context"]].concat());
+        assert_eq!(
+            addresses(&context["contexts"][0]["units"], "status"),
+            addresses(&report["reports"][0]["entries"], "category"),
+            "{filter:?}"
+        );
+    }
+}
+
+#[test]
+fn interactive_apply_validates_sources_as_they_are_on_disk_after_the_prompts() {
+    let dir = temp_dir("translations-apply-fresh-validation");
+    let overlay = "id: overlay.translation.da\nkind: translation\ntranslations: {}\n";
+    write_workspace(&dir, "Helsinki", overlay);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_brainbrew"))
+        .args([
+            "translations",
+            "--manifest",
+            dir.join("brainbrew.yaml").to_str().unwrap(),
+            "--all-targets",
+            "--path-prefix",
+            "notes.note.finland.fields.field.capital",
+            "--language",
+            "da",
+            "--apply",
+            "--interactive",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // The row prompt only appears once the reports have been planned, so the
+    // base deck breaks after planning and before validation.
+    let mut stdout = child.stdout.take().unwrap();
+    let mut seen = Vec::new();
+    while !String::from_utf8_lossy(&seen).contains("Rows to edit") {
+        let mut byte = [0];
+        assert_eq!(
+            stdout.read(&mut byte).unwrap(),
+            1,
+            "command ended before its row prompt: {}",
+            String::from_utf8_lossy(&seen)
+        );
+        seen.extend(byte);
+    }
+    fs::write(dir.join("deck.yaml"), "deck: [broken after planning\n").unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"\n\n\n\n\n\n")
+        .unwrap();
+    stdout.read_to_end(&mut seen).unwrap();
+    let output = child.wait_with_output().unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("deck.yaml"),
+        "stderr: {}",
+        stderr(&output)
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("da.yaml")).unwrap(),
+        overlay,
+        "a failed validation writes nothing"
+    );
+}
+
+/// Two targets whose patches both disagree with the base deck name.
+fn write_broken_targets(dir: &Path) {
+    write_workspace(dir, "Helsinki", MULTI_STAR_IGNORE_OVERLAY);
+    for (file, target, wrong) in [
+        ("a.yaml", "a-broken", "Wrong A"),
+        ("b.yaml", "b-broken", "Wrong B"),
+    ] {
+        fs::write(
+            dir.join(file),
+            format!(
+                "id: overlay.patch.{target}\nkind: patch\ndeck:\n  name:\n    intent: replace\n    value: Patched\n    expected_base:\n      value: {wrong}\n"
+            ),
+        )
+        .unwrap();
+    }
+    fs::write(
+        dir.join("brainbrew.yaml"),
+        r#"base: deck.yaml
+overlays:
+  overlay.patch.a-broken:
+    file: a.yaml
+    kind: patch
+  overlay.patch.b-broken:
+    file: b.yaml
+    kind: patch
+  overlay.translation.da:
+    file: da.yaml
+    kind: translation
+targets:
+  a-broken:
+    overlays:
+      - overlay.translation.da
+      - overlay.patch.a-broken
+  b-broken:
+    overlays:
+      - overlay.patch.b-broken
+  c-standard:
+    overlays:
+      - overlay.translation.da
+"#,
+    )
+    .unwrap();
 }
 
 fn write_workspace(dir: &Path, current_capital: &str, overlay: &str) {

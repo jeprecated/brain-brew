@@ -920,6 +920,56 @@ fn workbench_optional_metadata_list_is_paginated_and_keeps_full_totals() {
 }
 
 #[test]
+fn workbench_note_list_matches_entries_of_notes_whose_id_extends_another() {
+    let dir = temp_dir("workbench-nested-note-ids");
+    let note = |id: &str, guid: &str, capital: &str| {
+        format!(
+            "  {id}:\n    note_type_id: note-type.country\n    fields:\n      field.country: Finland\n      field.capital: {capital}\n      field.flag: ''\n    tags: []\n    adapter_ids:\n      crowdanki:guid: {guid}\n"
+        )
+    };
+    let (before, rest) = SAMPLE_CANONICAL_YAML.split_once("notes:\n").unwrap();
+    let (_, media) = rest.split_once("media:\n").unwrap();
+    fs::write(
+        dir.join("deck.yaml"),
+        format!(
+            "{before}notes:\n{}{}{}media:\n{media}",
+            note("note.a", "a", "Helsinki"),
+            note("note.a.b", "b", "Helsinki"),
+            note("note.c", "c", "Finland"),
+        ),
+    )
+    .unwrap();
+    write_workbench_manifest_and_overlay(
+        &dir,
+        "id: overlay.translation.da\nkind: translation\ntranslations:\n  no_change:\n    - Finland\nstale_translations:\n  - old_source: Gone\n    new_source: Helsinki\n    target: Helsingfors\n    context: notes.note.a.b\n",
+    );
+    let server = spawn_workbench_server([
+        "workbench",
+        "serve",
+        "--manifest",
+        dir.join("brainbrew.yaml").to_str().unwrap(),
+        "--port",
+        "0",
+        "--no-open",
+    ]);
+    let ids = |filter: &str| {
+        get_json(&server.url(&format!(
+            "/api/workbench/note-list?language=da&filter={filter}"
+        )))["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["note_id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(ids("all"), ["note.a", "note.a.b", "note.c"]);
+    assert_eq!(ids("missing"), ["note.a"]);
+    // Entries of `note.a.b` also start with `notes.note.a.`.
+    assert_eq!(ids("stale"), ["note.a", "note.a.b"]);
+}
+
+#[test]
 fn workbench_navigation_lists_reject_invalid_pagination() {
     let dir = temp_dir("workbench-navigation-list-errors");
     write_workbench_repeated_source_workspace(&dir);
@@ -6219,6 +6269,102 @@ fn media_hash_updates_hoisted_media_map_and_noops_second_run() {
 }
 
 #[test]
+fn media_hash_updates_many_entries_in_base_and_overlay_or_writes_nothing() {
+    const FI: &str = "14873f4faae48052921f9272d948a369f775b2406e57a9b8d55fb94452b73948";
+    let overlay = |hash_a: &str, hash_b: &str| {
+        format!(
+            "id: overlay.extension.maps\nkind: extension\nmedia:\n  media.map-a:\n    intent: add\n    path: map-a.png\n    sha256: {hash_a}\n  media.map-b:\n    intent: add\n    path: map-b.png\n    sha256: {hash_b}\n"
+        )
+    };
+    let declarations = |indent: &str, hash_fi: &str, hash_se: &str| {
+        format!(
+            "{indent}media.flags-fi-png:\n{indent}  path: flags/fi.png\n{indent}  sha256: {hash_fi}\n{indent}media.flags-se-png:\n{indent}  path: flags/se.png\n{indent}  sha256: {hash_se}\n"
+        )
+    };
+    let current = declarations("  ", FI, FI);
+    let one_entry = declarations("  ", FI, FI)
+        .lines()
+        .take(3)
+        .map(|line| format!("{line}\n"))
+        .collect::<String>();
+    assert!(MEDIA_CANONICAL_YAML.contains(&one_entry));
+
+    for included in [false, true] {
+        let dir = temp_dir("media-hash-many");
+        fs::create_dir_all(dir.join("media/flags")).unwrap();
+        for image in ["flags/fi.png", "flags/se.png", "map-a.png"] {
+            fs::write(dir.join("media").join(image), b"flag-bytes").unwrap();
+        }
+        fs::write(
+            dir.join("brainbrew.yaml"),
+            "base: deck.yaml\noverlays:\n  overlay.extension.maps:\n    file: maps.yaml\n    kind: extension\ntargets:\n  base:\n    overlays: []\n  maps:\n    overlays:\n      - overlay.extension.maps\n",
+        )
+        .unwrap();
+        let inline_deck = MEDIA_CANONICAL_YAML.replace(&one_entry, &current);
+        let (deck_before, deck_after) = if included {
+            let deck = inline_deck.replace(
+                &format!("media:\n{current}"),
+                "media: !include media.yaml\n",
+            );
+            fs::write(
+                dir.join("media.yaml"),
+                declarations("", "stale-fi", "stale-se"),
+            )
+            .unwrap();
+            (deck.clone(), deck)
+        } else {
+            (
+                inline_deck.replace(&current, &declarations("  ", "stale-fi", "stale-se")),
+                inline_deck,
+            )
+        };
+        let overlay_before = overlay("stale-a", "stale-b");
+        fs::write(dir.join("deck.yaml"), &deck_before).unwrap();
+        fs::write(dir.join("maps.yaml"), &overlay_before).unwrap();
+        let hash = || {
+            run([
+                "media",
+                "hash",
+                "--manifest",
+                dir.join("brainbrew.yaml").to_str().unwrap(),
+                "--all-targets",
+                "--media-root",
+                dir.join("media").to_str().unwrap(),
+            ])
+        };
+
+        // The last image is missing, so none of the others may be recorded.
+        let failed = hash();
+        assert!(!failed.status.success());
+        assert!(
+            stderr(&failed).contains("media.map-b"),
+            "{}",
+            stderr(&failed)
+        );
+        assert_eq!(read(&dir, "deck.yaml"), deck_before);
+        assert_eq!(read(&dir, "maps.yaml"), overlay_before);
+        if included {
+            assert_eq!(
+                read(&dir, "media.yaml"),
+                declarations("", "stale-fi", "stale-se")
+            );
+        }
+
+        fs::write(dir.join("media/map-b.png"), b"flag-bytes").unwrap();
+        let output = hash();
+        assert!(output.status.success(), "stderr: {}", stderr(&output));
+        let out = stdout(&output);
+        assert!(out.contains("files changed: 2"), "{out}");
+        assert!(out.contains("entries changed: 4"), "{out}");
+        assert_eq!(read(&dir, "deck.yaml"), deck_after);
+        assert_eq!(read(&dir, "maps.yaml"), overlay(FI, FI));
+        if included {
+            assert_eq!(read(&dir, "media.yaml"), declarations("", FI, FI));
+        }
+    }
+}
+
+#[test]
 fn media_images_to_refs_uses_hoisted_media_declarations() {
     let dir = temp_dir("media-images-to-refs-hoisted");
     fs::write(
@@ -8986,6 +9132,10 @@ tombstones: []
 "#,
             &format!("media: !include {include_path}\ntombstones: []\n"),
         )
+}
+
+fn read(dir: &Path, name: &str) -> String {
+    fs::read_to_string(dir.join(name)).unwrap()
 }
 
 fn stdout(output: &std::process::Output) -> String {

@@ -1,6 +1,7 @@
 use serde_json::json;
 
 use crate::args::{parse_targets_args, split_json_flag};
+use crate::concurrency::map_in_order;
 use crate::output::package_json;
 use crate::planner::ManifestRegistry;
 
@@ -29,13 +30,17 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         let mut all_targets = Vec::new();
         for loaded in registry.manifests() {
             let mut targets = Vec::new();
-            for target in loaded.manifest.targets.keys() {
+            let names = loaded.manifest.targets.keys().collect::<Vec<_>>();
+            let plans = map_in_order(&names, |target| {
                 let reference = loaded
                     .identity
                     .as_ref()
                     .map(|identity| format!("{}:{target}", identity.id))
-                    .unwrap_or_else(|| target.clone());
-                let plan = registry.plan(&reference)?;
+                    .unwrap_or_else(|| (*target).clone());
+                registry.resolve(&reference)
+            });
+            for (target, plan) in names.into_iter().zip(plans) {
+                let plan = plan?;
                 let overlays = plan
                     .overlays
                     .iter()
@@ -89,10 +94,13 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
             .unwrap()
         );
     } else {
-        for target in registry.target_references() {
-            // Planning is intentional: text and JSON listings reject the same
-            // missing refs, cycles, identity mismatches, and ambiguous graph.
-            registry.plan(&target)?;
+        // Planning is intentional: text and JSON listings reject the same
+        // missing refs, cycles, identity mismatches, and ambiguous graph.
+        // Targets plan concurrently and are reported in listing order.
+        let targets = registry.target_references();
+        let checked = map_in_order(&targets, |target| registry.resolve(target).map(drop));
+        for (target, checked) in targets.iter().zip(checked) {
+            checked?;
             println!("{target}");
         }
     }
