@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -376,7 +377,12 @@ fn reject_target_collision(
             ));
         }
     }
-    if entry_type == EntryType::Regular && targets.keys().any(|target| target.starts_with(relative))
+    // Paths order by component, so any descendants directly follow `relative`.
+    let next_target = targets
+        .range::<Path, _>((Bound::Excluded(relative), Bound::Unbounded))
+        .next();
+    if entry_type == EntryType::Regular
+        && next_target.is_some_and(|(target, _)| target.starts_with(relative))
     {
         return Err(format!(
             "archive package tree policy rejected file target {:?} colliding with a child target in entry {index}",
@@ -858,6 +864,73 @@ pub(crate) fn should_skip(name: &str) -> bool {
 mod tests {
     use super::*;
     use tar::{Builder, Header};
+
+    #[test]
+    fn target_collisions_are_reported_in_either_order_with_exact_text() {
+        use EntryType::{Directory, Regular};
+        let check = |earlier: &[(&str, EntryType)], relative: &str, kind| {
+            let targets = earlier
+                .iter()
+                .map(|(path, kind)| (PathBuf::from(path), *kind))
+                .collect();
+            reject_target_collision(&targets, Path::new(relative), kind, 7)
+        };
+        let policy = "archive package tree policy rejected";
+        for kind in [Regular, Directory] {
+            assert_eq!(
+                check(&[("a/b", Regular)], "a/b", kind),
+                Err(format!(
+                    "{policy} duplicate normalized target \"a/b\" in entry 7"
+                ))
+            );
+            assert_eq!(
+                check(&[("a", Regular)], "a/b/c", kind),
+                Err(format!(
+                    "{policy} target \"a/b/c\" below file \"a\" in entry 7"
+                ))
+            );
+            // Bytewise, `a-b` and `a.b` sort between `a` and `a/b`.
+            assert_eq!(
+                check(
+                    &[("a-b", Regular), ("a.b", Regular), ("a/b", kind)],
+                    "a",
+                    Regular
+                ),
+                Err(format!(
+                    "{policy} file target \"a\" colliding with a child target in entry 7"
+                ))
+            );
+        }
+        assert_eq!(check(&[("a/b", Regular)], "a", Directory), Ok(()));
+        assert_eq!(check(&[("a", Directory)], "a/b", Regular), Ok(()));
+        let siblings = [("a-b", Regular), ("a.b", Regular), ("ab/c", Regular)];
+        assert_eq!(check(&siblings, "a", Regular), Ok(()));
+    }
+
+    #[test]
+    fn file_target_collision_matches_a_scan_of_every_earlier_target() {
+        let names = ["a", "a-b", "a.b", "a b", "ab", "b", "A", "\u{e9}"];
+        let mut paths = names.map(PathBuf::from).to_vec();
+        for parent in names {
+            paths.extend(names.map(|child| Path::new(parent).join(child)));
+        }
+        paths.push(PathBuf::from("a/b/c"));
+        paths.push(PathBuf::from("a-b/a/b"));
+        // Every pair of earlier targets, checked against every later file.
+        for first in &paths {
+            for second in &paths {
+                let targets = BTreeMap::from([
+                    (first.clone(), EntryType::Directory),
+                    (second.clone(), EntryType::Directory),
+                ]);
+                for relative in &paths {
+                    let scanned = targets.keys().any(|target| target.starts_with(relative));
+                    let result = reject_target_collision(&targets, relative, EntryType::Regular, 1);
+                    assert_eq!(result.is_err(), scanned, "{targets:?} then {relative:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn archive_preflight_enforces_entry_file_total_and_path_budgets() {
